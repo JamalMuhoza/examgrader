@@ -4,7 +4,8 @@ This optional Apps Script receives graded PDFs and gradebook rows from Exam Tool
 
 What it creates:
 - Folder `Exam Tool/<exam title> (<version>)` with one PDF per student (re-saving replaces the earlier file of the same name).
-- Spreadsheet `Exam Tool - Gradebook` (inside the `Exam Tool` folder) with one tab per exam. Rows are updated by Student ID.
+- Spreadsheet `Exam Tool - Gradebook` (inside the `Exam Tool` folder) with one tab per exam. Rows are updated by Student ID. The first tab, `All exams`, is rebuilt from the exam tabs on every save: one row per student (matched by Student ID), the average, and a percent and points column per exam, with a green-yellow-red colour scale on the percent columns.
+- Folder `Exam Tool/Exams` with one JSON file per exam (`<title> (<version>).json`, replaced on each save): the exam, the per-student grading records (scores, marks, comments, flags, approval) and scan records without images. Data URLs and blobs are removed and a file is limited to about 20 MB. The app saves to it automatically and lists it on the Exams screen ("In Drive") so an exam can be opened on another device. Actions: `saveExam`, `listExams`, `loadExam` (same sign-in as every other action).
 
 ## Deploy
 

@@ -10,6 +10,11 @@
  *   { action: 'ping' }
  *   { action: 'savePdf',    exam: {id,title,...}, filename, b64 }
  *   { action: 'saveGrades', exam: {id,title,...}, header: [...], rows: [[...], ...] }
+ *     -> writes the exam's tab in the Gradebook sheet, then rebuilds the tab "All exams" from the per-exam tabs
+ *   { action: 'saveExam',   exam: {id,title,...}, students: [...], scans: [...] (optional, metadata only) }
+ *     -> one JSON file per exam in Exam Tool/Exams (replaced on each save). Data URLs and blobs are stripped, limit about 20 MB.
+ *   { action: 'listExams' } -> { ok, exams: [{ id (the exam id), fileId, title, course, date, version, updated, size }], gradebook: url|'' }
+ *   { action: 'loadExam', id } (exam id or Drive file id) -> { ok, exam, students, scans, updated }
  *   { action: 'aiModels' }
  *   { action: 'aiKey', model, prompt, maxPoints, typedKey, images: [jpegB64, ... up to 6 student answer boxes] }
  *     -> { ok, result: { answer, rubric: [{ item, points }], confidence: 'high'|'medium'|'low', note } }
@@ -30,6 +35,9 @@
  */
 
 var ROOT_FOLDER = 'Exam Tool';
+var EXAMS_FOLDER = 'Exams';                  // subfolder of ROOT_FOLDER: one JSON file per exam
+var MAX_EXAM_BYTES = 20 * 1024 * 1024;
+var ALL_TAB = 'All exams';
 var BOOK_NAME = 'Exam Tool - Gradebook';
 var OLD_ROOT_FOLDER = 'Exam Grader';        // earlier names: renamed in place so existing PDFs and the gradebook stay together
 var OLD_BOOK_NAME = 'Exam Grader - Gradebook';
@@ -53,6 +61,9 @@ function doPost(e) {
         case 'ping': return out_({ ok: true, message: 'Exam Tool server ready', user: Session.getEffectiveUser().getEmail(), signedInAs: auth.email || '', mode: auth.legacy ? 'token' : 'sign-in' });
         case 'savePdf': return out_(savePdf_(req));
         case 'saveGrades': return out_(saveGrades_(req));
+        case 'saveExam': return out_(saveExam_(req));
+        case 'listExams': return out_(listExams_());
+        case 'loadExam': return out_(loadExam_(req));
         default: return out_({ ok: false, error: 'Unknown action: ' + req.action });
       }
     } finally { lock.releaseLock(); }
@@ -221,7 +232,163 @@ function saveGrades_(req) {
   sh.getRange(1, 1, data.length, width).setValues(data);
   sh.getRange(1, 1, 1, width).setFontWeight('bold');
   sh.setFrozenRows(1);
-  return { ok: true, url: ss.getUrl(), sheet: tab, rows: data.length - 1 };
+  var all = false;
+  try { all = updateAllExams_(ss); } catch (err) { all = false; }   // the per-exam tab is already saved; the summary tab is rebuilt on the next save
+  return { ok: true, url: ss.getUrl(), gid: sh.getSheetId(), sheet: tab, rows: data.length - 1, allExams: all };
+}
+
+// "All exams" tab: one row per student (matched by Student ID, else by name), one % and one pts column per exam tab, and the average.
+// Rebuilt from the per-exam tabs each time; green (high) - yellow (50) - red (low) colour scale on the percent columns.
+function updateAllExams_(ss) {
+  var exams = [], people = {}, order = [];
+  ss.getSheets().forEach(function (sh) {
+    var name = sh.getName();
+    if (name === ALL_TAB || sh.getLastRow() < 2) return;
+    var data = sh.getRange(1, 1, sh.getLastRow(), Math.max(sh.getLastColumn(), 1)).getValues();
+    var h = data[0].map(String);
+    var iId = h.indexOf('Student ID'), iName = h.indexOf('Name (roster)'), iPct = h.indexOf('Percent'), iTot = h.indexOf('Total');
+    if (iId < 0 || iPct < 0) return;
+    var ei = exams.length; exams.push(name);
+    for (var r = 1; r < data.length; r++) {
+      var id = String(data[r][iId] === null || data[r][iId] === undefined ? '' : data[r][iId]).trim();
+      var nm = iName >= 0 ? String(data[r][iName] || '').trim() : '';
+      var key = id || (nm ? 'name:' + nm.toLowerCase() : '');
+      if (!key) continue;
+      if (!people[key]) { people[key] = { id: id, name: nm, v: {} }; order.push(key); }
+      if (!people[key].name && nm) people[key].name = nm;
+      var pct = Number(data[r][iPct]);
+      people[key].v[ei] = { pct: data[r][iPct] === '' || !isFinite(pct) ? '' : pct, pts: iTot >= 0 ? data[r][iTot] : '' };
+    }
+  });
+  var header = ['Student ID', 'Name', 'Average %'];
+  exams.forEach(function (n) { header.push(n + ' %', n + ' pts'); });
+  order.sort(function (a, b) { return (people[a].name || '~').toLowerCase() < (people[b].name || '~').toLowerCase() ? -1 : 1; });
+  var rows = order.map(function (k) {
+    var p = people[k], sum = 0, n = 0, row = [p.id, p.name, ''];
+    exams.forEach(function (x, i) {
+      var v = p.v[i];
+      row.push(v ? v.pct : '', v ? v.pts : '');
+      if (v && v.pct !== '') { sum += v.pct; n++; }
+    });
+    row[2] = n ? Math.round(sum / n * 10) / 10 : '';
+    return row;
+  });
+  var sh = ss.getSheetByName(ALL_TAB) || ss.insertSheet(ALL_TAB);
+  sh.clearContents();
+  var data2 = [header].concat(rows), width = header.length;
+  sh.getRange(1, 1, data2.length, width).setValues(data2);
+  sh.getRange(1, 1, 1, width).setFontWeight('bold');
+  sh.setFrozenRows(1);
+  var note = data2.length + 2;
+  sh.getRange(note, 1, 1, 1).setValues([['Colour scale on the percent columns: green = high, yellow = 50, red = 0 (Excel and Sheets conditional formatting).']]);
+  if (rows.length) {
+    var rules = [];
+    for (var c = 3; c <= width; c += (c === 3 ? 1 : 2)) {
+      rules.push(SpreadsheetApp.newConditionalFormatRule()
+        .setGradientMinpointWithValue('#F8696B', SpreadsheetApp.InterpolationType.NUMBER, '0')
+        .setGradientMidpointWithValue('#FFEB84', SpreadsheetApp.InterpolationType.NUMBER, '50')
+        .setGradientMaxpointWithValue('#63BE7B', SpreadsheetApp.InterpolationType.NUMBER, '100')
+        .setRanges([sh.getRange(2, c, rows.length, 1)]).build());
+    }
+    sh.setConditionalFormatRules(rules);
+  }
+  ss.setActiveSheet(sh);
+  ss.moveActiveSheet(1);
+  return true;
+}
+
+// ======================= exams saved to Drive (Exam Tool/Exams, one JSON file per exam) =======================
+
+function examsDir_() { return folder_(folder_(null, ROOT_FOLDER), EXAMS_FOLDER); }
+
+// copy without Blob values and without data: URLs (scan images stay on the device); n counts what was left out
+function strip_(v, st, depth) {
+  depth = depth || 0;
+  if (typeof v === 'string') { if (v.length > 4 && v.substr(0, 5) === 'data:') { st.n++; return ''; } return v; }
+  if (!v || typeof v !== 'object' || depth > 40) return v;
+  if (Array.isArray(v)) return v.map(function (x) { return strip_(x, st, depth + 1); });
+  var o = {};
+  Object.keys(v).forEach(function (k) {
+    if (k === 'blob') { st.n++; return; }
+    o[k] = strip_(v[k], st, depth + 1);
+  });
+  return o;
+}
+
+function examMeta_(exam, students) {
+  var stamp = Number(exam.updated) || 0;
+  (students || []).forEach(function (s) { if (s && Number(s.updated) > stamp) stamp = Number(s.updated); });
+  return { id: String(exam.id), title: String(exam.title || ''), course: String(exam.course || ''), date: String(exam.date || ''), version: String(exam.version || ''), updated: stamp, examUpdated: Number(exam.updated) || 0 };
+}
+function metaOf_(file) {
+  var d = '';
+  try { d = file.getDescription() || ''; } catch (e) { d = ''; }
+  if (d.indexOf('examtool ') !== 0) return null;
+  try { var m = JSON.parse(d.slice(9)); return m && m.id ? m : null; } catch (e) { return null; }
+}
+function examFileById_(dir, id) {
+  var props = PropertiesService.getScriptProperties(), fid = props.getProperty('EXAMFILE_' + id);
+  if (fid) {
+    try { var f = DriveApp.getFileById(fid); if (!f.isTrashed()) { var m = metaOf_(f); if (m && m.id === id) return f; } } catch (e) { /* look it up */ }
+  }
+  var it = dir.getFiles();
+  while (it.hasNext()) {
+    var g = it.next(), gm = metaOf_(g);
+    if (gm && gm.id === id) { props.setProperty('EXAMFILE_' + id, g.getId()); return g; }
+  }
+  return null;
+}
+
+function saveExam_(req) {
+  var ex = req.exam;
+  if (!ex || typeof ex !== 'object' || !ex.id) return { ok: false, error: 'exam with an id is required' };
+  if (req.students !== undefined && !Array.isArray(req.students)) return { ok: false, error: 'students must be a list' };
+  var st = { n: 0 };
+  var students = strip_(req.students || [], st), scans = strip_(req.scans || [], st);
+  var doc = { format: 'examtool-exam', version: 1, saved: Date.now(), exam: ex, students: students, scans: scans };
+  var json = JSON.stringify(doc), examImages = false;
+  if (json.length > MAX_EXAM_BYTES) { doc.exam = strip_(ex, st); doc.examImagesRemoved = true; examImages = true; json = JSON.stringify(doc); }
+  if (json.length > MAX_EXAM_BYTES) return { ok: false, error: 'This exam is too large to save to Drive (' + (json.length / 1048576).toFixed(1) + ' MB; the limit is ' + (MAX_EXAM_BYTES / 1048576) + ' MB). It is saved on this device.' };
+  var meta = examMeta_(doc.exam, students);
+  var dir = examsDir_();
+  var file = examFileById_(dir, meta.id);
+  var base = examName_(ex), name = base + '.json';
+  var clash = dir.getFilesByName(name);
+  while (clash.hasNext()) { var c = clash.next(); if (!file || c.getId() !== file.getId()) { name = base + ' [' + meta.id + '].json'; break; } }
+  if (file) { file.setContent(json); if (file.getName() !== name) file.setName(name); }
+  else { file = dir.createFile(name, json, 'application/json'); }
+  file.setDescription('examtool ' + JSON.stringify(meta));
+  PropertiesService.getScriptProperties().setProperty('EXAMFILE_' + meta.id, file.getId());
+  return { ok: true, id: meta.id, fileId: file.getId(), name: name, url: file.getUrl(), size: json.length, updated: meta.updated, stripped: st.n, examImagesRemoved: examImages, folder: dir.getUrl() };
+}
+
+function listExams_() {
+  var dir = examsDir_(), out = [], it = dir.getFiles();
+  while (it.hasNext()) {
+    var f = it.next(), m = metaOf_(f);
+    if (!m) continue;
+    out.push({ id: m.id, fileId: f.getId(), title: m.title, course: m.course, date: m.date, version: m.version, updated: m.updated, examUpdated: m.examUpdated, size: f.getSize(), url: f.getUrl() });
+  }
+  out.sort(function (a, b) { return b.updated - a.updated; });
+  var book = '';
+  try { var bid = prop_('BOOK_ID'); if (bid) book = SpreadsheetApp.openById(bid).getUrl(); } catch (e) { book = ''; }
+  return { ok: true, exams: out, gradebook: book, folder: dir.getUrl() };
+}
+
+function loadExam_(req) {
+  var id = String(req.id || '');
+  if (!id) return { ok: false, error: 'id is required' };
+  var dir = examsDir_(), file = examFileById_(dir, id);
+  if (!file) {   // a Drive file id: only files of the Exams folder
+    var it = dir.getFiles();
+    while (it.hasNext()) { var g = it.next(); if (g.getId() === id && metaOf_(g)) { file = g; break; } }
+  }
+  if (!file) return { ok: false, error: 'No saved exam with this id in Google Drive' };
+  var doc;
+  try { doc = JSON.parse(file.getBlob().getDataAsString()); } catch (e) { return { ok: false, error: 'The saved exam file could not be read' }; }
+  if (!doc || !doc.exam) return { ok: false, error: 'The saved exam file is not an Exam Tool exam' };
+  var m = metaOf_(file) || examMeta_(doc.exam, doc.students);
+  return { ok: true, exam: doc.exam, students: doc.students || [], scans: doc.scans || [], updated: m.updated, saved: doc.saved || 0, examImagesRemoved: !!doc.examImagesRemoved };
 }
 
 // ======================= AI grading suggestions (Google Gemini API) =======================
