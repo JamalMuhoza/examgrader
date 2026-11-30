@@ -1,4 +1,4 @@
-/* Exam Grader - automatic AI grading of written answers (Google Gemini through the teacher's own Apps Script server).
+/* Exam Tool - automatic AI grading of written answers (Google Gemini through the teacher's own Apps Script server).
  * Only the cropped answer box (and the same box from the teacher's key) is sent. Results are draft grades the teacher can correct. */
 'use strict';
 
@@ -49,9 +49,11 @@ const AI = (() => {
 
   // ---- POST to the Apps Script server; returns the JSON even when ok:false (rate limits) ----
   async function post(url, token, payload) {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ token: token || '', ...payload }), redirect: 'follow' });
+    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...Auth.fields(token), ...payload }), redirect: 'follow' });
     const txt = await r.text();
-    try { return JSON.parse(txt); } catch (e) { return { ok: false, error: 'Server did not return JSON: ' + txt.slice(0, 120) }; }
+    let j; try { j = JSON.parse(txt); } catch (e) { return { ok: false, error: 'Server did not return JSON: ' + txt.slice(0, 120) }; }
+    Auth.rejected(j);
+    return j;
   }
 
   // ---- answer box crop from the rectified scan (never the cover page, never the name/ID area): CV.boxCrop ----

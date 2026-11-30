@@ -1,4 +1,4 @@
-/* Exam Grader - IndexedDB storage */
+/* Exam Tool - IndexedDB storage */
 'use strict';
 
 const DB = (() => {

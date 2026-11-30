@@ -1,4 +1,4 @@
-/* Exam Grader - shared helpers */
+/* Exam Tool - shared helpers */
 'use strict';
 
 const U = (() => {

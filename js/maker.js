@@ -1,4 +1,4 @@
-/* Exam Grader - making exams: read a teacher's exam document (.docx, .pdf, .txt, page photos) into questions.
+/* Exam Tool - making exams: read a teacher's exam document (.docx, .pdf, .txt, page photos) into questions.
  * Text extraction runs in the browser (JSZip for .docx, pdf.js for .pdf). The deterministic parser reads the
  * Exam template format and common variants; the optional AI reader (Gemini through the teacher's Apps Script server)
  * copies questions verbatim when the parser cannot. Nothing is dropped silently: unread text comes back as warnings. */
@@ -904,7 +904,7 @@ const Maker = (() => {
     return zip.generateAsync({ type: 'blob', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
   }
 
-  // Read a filled Word template deterministically (no AI). Returns null when the file is not the Exam Grader template.
+  // Read a filled Word template deterministically (no AI). Returns null when the file is not the Exam Tool template.
   async function parseTemplateDocx(buf) {
     const zip = buf instanceof JSZip ? buf : await JSZip.loadAsync(buf);
     const f = zip.file('word/document.xml');

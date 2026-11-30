@@ -1,4 +1,4 @@
-/* Exam Grader - application UI */
+/* Exam Tool - application UI */
 'use strict';
 
 (() => {
@@ -22,6 +22,10 @@
     S.settings = Object.assign({}, DEFAULT_SETTINGS, await DB.getKV('settings', {}));
     S.settings.omr = Object.assign({}, CV.DEFAULT_TH, S.settings.omr || {});
     S.settings.ai = Object.assign({}, AI.DEFAULTS, S.settings.ai || {});
+    if (!Auth.signedIn()) await Auth.gate(S.settings, saveSettings);   // nothing but the sign-in screen until signed in
+    const so = $('#btnSignOut');
+    so.classList.remove('hidden'); so.title = 'Signed in as ' + Auth.name();
+    so.onclick = () => { Auth.signOut(); location.reload(); };
     S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
     const last = await DB.getKV('currentExam', null);
     if (last && S.exams.find(e => e.id === last)) await selectExam(last, false);
@@ -431,7 +435,7 @@
     const blob = Layout.buildPDF(e, L(), {}).output('blob');
     const pdf = (await U.blobToDataURL(blob)).split(',')[1];
     const exam = JSON.parse(JSON.stringify(e));
-    ['layout', 'layoutSig', 'printedSig', 'keyScan', 'roster', 'created', 'updated'].forEach(k => delete exam[k]);
+    ['layout', 'layoutSig', 'printedSig', 'keyScan', 'keyHold', 'keySource', 'roster', 'created', 'updated'].forEach(k => delete exam[k]);
     exam.kind = Layout.kindOf(e);
     const keyBoxes = {};
     const ks = e.keyScan;
@@ -1033,6 +1037,7 @@
   // automatic pipeline after new pages: multiple choice is graded on the fly (OMR + key); written answers go to the AI queue
   async function afterIngest(announce) {
     if (!S.exam) return;
+    if (keyHoldOn()) { await keyIngestHook(announce); return; }   // a key waits for confirmation: nothing is graded yet
     const n = enqueueMissing();
     const nStu = S.students.length;
     if (announce && nStu) {
@@ -1053,35 +1058,66 @@
     return created;
   }
 
-  // ---------------- Answer key upload (a filled copy of the exam: shaded bubbles + model answer and rubric in each box) ----------------
+  // ---------------- Answer key: four ways to give the exam its key ----------------
+  // 1 Upload key: a filled copy of the exam (shaded bubbles + model answer and rubric in each box).
+  // 2 Load key: the key of another exam saved on this device (matched by question count and type, differences shown first).
+  // 3 Key in the scans: the filled key is scanned with the student papers and recognised by the reserved student ID 0000000 (all zeros).
+  // 4 Auto key: built from the students' papers (multiple choice by agreement, written answers proposed by the AI); always confirmed by the teacher.
+  // While a key from (3) or (4) is waiting for confirmation (exam.keyHold) nothing is graded: no AI queue, no approval.
+  const KEYUI = { load: false, pick: null };
+  const keyHoldOn = () => !!(S.exam && S.exam.keyHold);
+  const keyZeroId = () => '0'.repeat((S.exam && S.exam.idDigits) || 7);
+  const keySort = (a, b) => a.key - b.key;
+
   function keyCard() {
     const card = el('div', { class: 'card keycard', id: 'keyCard' },
       el('h3', {}, 'Answer key'),
-      el('p', { class: 'small muted' }, 'Print a blank copy of the exam, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside each written-answer box. Upload that copy here (PDF or photos, any page order). It is read as the answer key, never as a student. Uploading a new key regrades everything.'),
+      el('p', { class: 'small muted' }, 'Print a blank copy of the exam, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside each written-answer box. Upload that copy here (PDF or photos, any page order). It is read as the answer key, never as a student. A new key regrades everything.'),
       el('div', { class: 'row wrap' },
         el('label', { class: 'btn primary', id: 'btnUploadKey' }, 'Upload key',
           el('input', { type: 'file', id: 'keyInput', multiple: true, accept: 'application/pdf,image/*', class: 'hidden', onchange: ev => {
             const files = Array.from(ev.target.files); ev.target.value = '';
             ingestKey(files).catch(err => { console.error(err); const p = $('#keyProgress'); if (p) p.textContent = 'Error: ' + err.message; toast('Key upload failed: ' + err.message, 'bad'); });
           } })),
+        el('button', { class: 'btn', id: 'btnLoadKey', title: 'Use the key of another exam saved on this device', onclick: () => { KEYUI.load = !KEYUI.load; KEYUI.pick = null; renderKeySummary(); } }, 'Load key'),
+        el('button', { class: 'btn', id: 'btnKeyScans', title: 'Scan the filled key together with the student papers', onclick: () => armKey('scans').catch(keyErr) }, 'Key in the scans'),
+        el('button', { class: 'btn', id: 'btnAutoKey', title: 'Build the key from the students\' scanned work', onclick: () => armKey('auto').catch(keyErr) }, 'Auto key'),
         el('span', { class: 'small muted', id: 'keyProgress' })),
+      el('p', { class: 'small muted' }, `Load key copies the key of another saved exam. Key in the scans: scan the filled key with the student papers; it is recognised by the student ID ${keyZeroId()} bubbled on its cover. Auto key: the app proposes the key from the students' work; you confirm or edit it before anything is graded.`),
       el('div', { id: 'keySummary' }));
     renderKeySummary(card.querySelector('#keySummary'));
     return card;
   }
+  function keyErr(err) { console.error(err); toast('Key: ' + err.message, 'bad'); }
 
   function keyFlags(e) {
     const ks = e.keyScan; if (!ks) return [];
     return e.mc.map((q, i) => ({ q, i, r: ks.mc[q.id] })).filter(x => x.r && x.r.status !== 'single' && !x.r.confirmed);
+  }
+  function keySourceLine(e) {
+    const k = e.keySource; if (!k) return '';
+    const when = new Date(k.at).toLocaleString();
+    if (k.type === 'load') return `Key loaded from the exam "${k.from}" (${when}): ${k.mc} multiple-choice answers, ${k.sa} written-answer keys.`;
+    if (k.type === 'scans') return `Key read from the key paper found in the scans (${when}) and confirmed.`;
+    if (k.type === 'auto') return `Key built from ${k.n} student papers (${when}) and confirmed.`;
+    return '';
   }
 
   function renderKeySummary(box) {
     box = box || $('#keySummary'); if (!box) return;
     box.innerHTML = '';
     const e = S.exam, ks = e.keyScan, lay = L();
+    renderHoldBar();
+    if (KEYUI.load) box.appendChild(loadKeyPanel());
+    if (e.keyHold) box.appendChild(holdPanel());
     const keyStr = e.mc.map(q => q.answer || '?').join('');
     const grouped = keyStr.replace(/(.{5})(?=.)/g, '$1 ');
     if (!ks) {
+      if (e.keySource) {
+        box.appendChild(el('div', { class: 'small' }, el('strong', {}, 'Multiple-choice key: '), el('code', { id: 'keyString' }, grouped)));
+        box.appendChild(el('p', { class: 'small muted', id: 'keyStats' }, keySourceLine(e) + (e.sa.length ? ' Written answers use the model answers and rubrics saved with each question.' : '')));
+        return;
+      }
       box.appendChild(el('p', { class: 'small' }, 'No key uploaded yet. Multiple choice uses the answers set in Setup', e.mc.length ? ': ' : '.', e.mc.length ? el('code', { id: 'keyString' }, grouped) : null,
         e.sa.length ? '. Written answers use the typed model answer and rubric only.' : ''));
       return;
@@ -1089,7 +1125,8 @@
     const nRead = e.mc.filter(q => ks.mc[q.id] && ks.mc[q.id].status === 'single').length;
     const flags = keyFlags(e);
     box.appendChild(el('div', { class: 'small' }, el('strong', {}, 'Multiple-choice key: '), el('code', { id: 'keyString' }, grouped)));
-    box.appendChild(el('p', { class: 'small muted', id: 'keyStats' }, `Read from the key copy (${new Date(ks.at).toLocaleString()}): ${nRead} of ${e.mc.length} answers read from the shaded bubbles; key pages ${ks.pages.join(', ') || 'none'}.` + (flags.length ? ` ${flags.length} need your confirmation.` : '')));
+    const how = e.keySource && e.keySource.type !== 'upload' ? keySourceLine(e) : `Read from the key copy (${new Date(ks.at).toLocaleString()}): ${nRead} of ${e.mc.length} answers read from the shaded bubbles; key pages ${ks.pages.join(', ') || 'none'}.`;
+    box.appendChild(el('p', { class: 'small muted', id: 'keyStats' }, how + (flags.length ? ` ${flags.length} need your confirmation.` : '')));
     if (flags.length) {
       const fl = el('div', { class: 'keyflags', id: 'keyFlags' });
       flags.forEach(({ q, i, r }) => {
@@ -1108,10 +1145,361 @@
         const k = ks.sa[q.id];
         return el('figure', { class: 'keythumb', 'data-sa': i + 1 },
           k ? el('img', { src: 'data:image/jpeg;base64,' + k.b64, alt: `Key and rubric for SA${i + 1}` }) : el('div', { class: 'nothumb' }, 'no key image'),
-          el('figcaption', {}, `SA${i + 1} (${U.fmt(q.max)} pts)` + (k ? '' : ': not in the key upload; typed key only')));
+          el('figcaption', {}, `SA${i + 1} (${U.fmt(q.max)} pts)` + (k ? '' : ': not in the key; typed key only')));
       })));
     }
     if ((ks.warnings || []).length) box.appendChild(el('ul', { class: 'warnlist small', id: 'keyWarnings' }, ks.warnings.map(w => el('li', {}, w))));
+  }
+
+  // one bar on every screen while a key waits for confirmation
+  function renderHoldBar() {
+    const bar = $('#keyhold'); if (!bar) return;
+    bar.innerHTML = '';
+    if (!keyHoldOn()) { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    const d = S.exam.keyHold.draft;
+    bar.appendChild(el('div', { class: 'aiqrow' }, el('span', { id: 'keyholdText' }, d ? 'The proposed key waits for your confirmation. Nothing is graded until you confirm it.' : 'Waiting for the key. Nothing is graded until the key is confirmed.'),
+      S.view === 'scan' || S.view === 'setup' ? null : el('button', { class: 'btn small', id: 'keyholdGo', onclick: () => go('scan') }, 'Open key')));
+  }
+
+  // ---- Load key ----
+  const normQ = t => String(t || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 50);
+  function compareKeys(src, dst) {
+    const blocking = [], warnings = [];
+    if (src.mc.length !== dst.mc.length) blocking.push(`Multiple choice: ${dst.mc.length} questions here, ${src.mc.length} in "${src.title}".`);
+    if (src.sa.length !== dst.sa.length) blocking.push(`Written answers: ${dst.sa.length} questions here, ${src.sa.length} in "${src.title}".`);
+    if (!blocking.length) {
+      dst.mc.forEach((q, i) => {
+        const s = src.mc[i], nc = (q.choices || []).length, sc = (s.choices || []).length;
+        if (s.answer && Layout.LETTERS.indexOf(s.answer) >= nc) blocking.push(`Question ${i + 1}: the key answer ${s.answer} does not exist here (${nc} choices).`);
+        if (!s.answer) warnings.push(`Question ${i + 1}: the other exam has no answer for it; it keeps ${q.answer || 'no answer'} here.`);
+        if (nc !== sc) warnings.push(`Question ${i + 1}: ${nc} choices here, ${sc} there.`);
+        if ((+q.points || 0) !== (+s.points || 0)) warnings.push(`Question ${i + 1}: ${U.fmt(+q.points || 0)} point(s) here, ${U.fmt(+s.points || 0)} there (points here are kept).`);
+        if (normQ(q.stem || q.prompt || q.text) && normQ(s.stem || s.prompt || s.text) && normQ(q.stem || q.prompt || q.text) !== normQ(s.stem || s.prompt || s.text)) warnings.push(`Question ${i + 1}: the wording differs.`);
+      });
+      dst.sa.forEach((q, i) => {
+        const s = src.sa[i];
+        if ((+q.max || 0) !== (+s.max || 0)) warnings.push(`Written ${i + 1}: ${U.fmt(+q.max || 0)} points here, ${U.fmt(+s.max || 0)} there (points here are kept).`);
+        const has = !!((s.modelAnswer || s.key || s.rubric) || (s.keyImgs || []).length || (src.keyScan && src.keyScan.sa && src.keyScan.sa[s.id]));
+        if (!has) warnings.push(`Written ${i + 1}: the other exam has no key for it.`);
+        if (normQ(q.prompt) && normQ(s.prompt) && normQ(q.prompt) !== normQ(s.prompt)) warnings.push(`Written ${i + 1}: the wording differs.`);
+      });
+    }
+    return { blocking, warnings };
+  }
+  function hasKey(x) { return x.mc.some(q => q.answer) || x.sa.some(q => q.modelAnswer || q.key || q.rubric || (q.keyImgs || []).length) || !!(x.keyScan); }
+
+  function loadKeyPanel() {
+    const e = S.exam, others = S.exams.filter(x => x.id !== e.id);
+    const wrap = el('div', { class: 'card', id: 'keyLoad' }, el('h3', {}, 'Load key from another exam'),
+      el('p', { class: 'small muted' }, 'Questions are matched by position (1st to 1st) and by type, so use it for another version of the same exam or a repeat of it. Differences are listed before anything is applied.'));
+    if (!others.length) { wrap.appendChild(el('p', { class: 'small', id: 'keyLoadNone' }, 'There is no other exam saved on this device.')); return wrap; }
+    const sel = el('select', { id: 'keyLoadSel', 'aria-label': 'Exam to load the key from' }, el('option', { value: '' }, 'Choose an exam'),
+      others.map(x => el('option', { value: x.id, selected: KEYUI.pick === x.id }, `${x.title || 'Untitled'} (${x.version || '-'}), ${x.mc.length} multiple choice, ${x.sa.length} written${hasKey(x) ? '' : ', no key'}`)));
+    sel.onchange = () => { KEYUI.pick = sel.value || null; renderKeySummary(); };
+    wrap.appendChild(sel);
+    const src = others.find(x => x.id === KEYUI.pick);
+    if (src) {
+      const cmp = compareKeys(src, e);
+      if (!hasKey(src)) cmp.blocking.push(`"${src.title}" has no key to load.`);
+      wrap.appendChild(el('div', { id: 'keyLoadCmp' },
+        el('p', { class: 'small' }, el('strong', {}, `${e.mc.length} multiple choice and ${e.sa.length} written questions here, ${src.mc.length} and ${src.sa.length} in "${src.title}".`)),
+        cmp.blocking.length ? el('div', { class: 'card warn', id: 'keyLoadBlock' }, el('strong', { class: 'small' }, 'These must be fixed first; the key cannot be loaded:'), el('ul', { class: 'small' }, cmp.blocking.map(m => el('li', {}, m)))) : null,
+        cmp.warnings.length ? el('div', { class: 'card warn', id: 'keyLoadWarn' }, el('strong', { class: 'small' }, `${cmp.warnings.length} difference(s):`), el('ul', { class: 'small' }, cmp.warnings.map(m => el('li', {}, m)))) : (cmp.blocking.length ? null : el('p', { class: 'small', id: 'keyLoadSame' }, 'The questions match: same counts, types, points and wording.')),
+        el('div', { class: 'row wrap' },
+          el('button', { class: 'btn primary', id: 'keyLoadApply', disabled: cmp.blocking.length > 0, onclick: () => applyLoadedKey(src).catch(keyErr) }, cmp.warnings.length ? 'Apply the key with these differences' : 'Apply the key'),
+          el('button', { class: 'btn', id: 'keyLoadCancel', onclick: () => { KEYUI.load = false; KEYUI.pick = null; renderKeySummary(); } }, 'Cancel'))));
+    } else wrap.appendChild(el('div', { class: 'row' }, el('button', { class: 'btn', id: 'keyLoadCancel', onclick: () => { KEYUI.load = false; renderKeySummary(); } }, 'Cancel')));
+    return wrap;
+  }
+
+  async function applyLoadedKey(src) {
+    const e = S.exam, now = Date.now();
+    e.mc.forEach((q, i) => { if (src.mc[i].answer) q.answer = src.mc[i].answer; });
+    e.sa.forEach((q, i) => {
+      const s = src.sa[i];
+      ['modelAnswer', 'key', 'rubric'].forEach(k => { if (s[k]) q[k] = s[k]; });
+      if ((s.keyImgs || []).length) q.keyImgs = JSON.parse(JSON.stringify(s.keyImgs));
+    });
+    const ks = { at: now, pages: [], mc: {}, sa: {}, warnings: [] };
+    e.mc.forEach(q => { ks.mc[q.id] = { status: q.answer ? 'single' : 'blank', choice: q.answer || null, marked: q.answer ? [q.answer] : [] }; });
+    if (src.keyScan && src.keyScan.sa) e.sa.forEach((q, i) => { const k = src.keyScan.sa[src.sa[i].id]; if (k) ks.sa[q.id] = { ...k }; });
+    e.keyScan = ks;
+    e.keySource = { type: 'load', at: now, from: `${src.title || 'Untitled'} (${src.version || '-'})`, mc: e.mc.filter(q => q.answer).length, sa: e.sa.filter((q, i) => ks.sa[q.id] || q.modelAnswer || q.key || q.rubric || (q.keyImgs || []).length).length };
+    e.keyHold = null; KEYUI.load = false; KEYUI.pick = null;
+    await saveExam(false);
+    await keyChanged('Key loaded from "' + src.title + '"');
+  }
+
+  // ---- Key in the scans / Auto key: hold grading, then confirm ----
+  async function armKey(mode) {
+    const e = S.exam;
+    KEYUI.load = false;
+    if (e.keyHold && e.keyHold.mode === mode) { await disarmKey(); return; }
+    e.keyHold = { mode, at: Date.now(), draft: null, note: '' };
+    await saveExam(false);
+    renderKeySummary(); renderQ();
+    if (mode === 'scans' && S.students.length) await keyIngestHook(true);
+    renderKeySummary();
+  }
+  async function disarmKey(msg) {
+    const e = S.exam; e.keyHold = null;
+    await saveExam(false);
+    renderKeySummary(); renderQ();
+    if (msg) toast(msg);
+    if (aiOn()) { enqueueMissing(); runQueue(); }
+  }
+
+  // called after pages are scanned while a key waits: look for the key paper (scans) or note that the proposal is out of date (auto)
+  async function keyIngestHook(announce) {
+    const e = S.exam, h = e.keyHold; if (!h) return;
+    if (h.mode === 'scans') {
+      if (h.draft) { renderKeySummary(); return; }
+      const zero = keyZeroId();
+      const cands = S.students.slice().sort(keySort).filter(st => gradeOf(st).id === zero);
+      if (cands.length) {
+        const g = gradeOf(cands[0]);
+        if (announce || !g.missing.length) { await takeKeyPaper(cands[0], cands.length > 1 ? `${cands.length} papers carry the key ID ${zero}; the first one was used.` : ''); return; }
+        h.note = `Key paper found (ID ${zero}); waiting for its page(s) ${g.missing.join(', ')}.`;
+      } else h.note = `No paper with the key ID ${zero} found yet. Nothing is graded until the key paper is scanned and confirmed.`;
+      renderKeySummary();
+      if (announce) toast(h.note);
+    } else {
+      if (h.draft) h.draft.stale = true;
+      renderKeySummary();
+      if (announce) toast(`${S.students.length} paper(s) scanned. Nothing is graded yet: build the key from the scans, then confirm it.`);
+    }
+  }
+
+  // read the key paper from its stored scans (no second scan needed), take it out of the student list, keep its images aside
+  async function takeKeyPaper(stu, warn) {
+    const e = S.exam, lay = L(), g = gradeOf(stu);
+    const mine = S.scans.filter(s => s.studentId === stu.id);
+    const warnings = warn ? [warn] : [];
+    const items = [];
+    for (const [pn, scan] of Object.entries(g.pages)) {
+      const im = await imgOf(scan);
+      items.push({ pn: +pn, img: im, mc: scan.omr || {} });
+    }
+    (g.dups ? [`${g.dups} duplicate page(s) on the key paper were ignored.`] : []).forEach(w => warnings.push(w));
+    const ks = buildKeyScan(items, warnings);
+    await DB.setKV('keypaper:' + e.id, mine.map(s => ({ id: s.id, page: s.page, blob: s.blob, thumb: s.thumb, origin: s.origin })));
+    for (const s of mine) await DB.del('scans', s.id);
+    await DB.del('students', stu.id);
+    S.scans = S.scans.filter(s => s.studentId !== stu.id);
+    S.students = S.students.filter(s => s.id !== stu.id);
+    PAGECACHE.delete(stu.id);
+    if (S.session.studentId === stu.id) S.session.studentId = null;
+    e.keyHold.note = '';
+    e.keyHold.draft = {
+      source: 'scans', at: Date.now(), label: g.name || g.id || 'key paper', keyScan: ks, warnings: ks.warnings,
+      mc: e.mc.map(q => { const r = ks.mc[q.id]; return { qid: q.id, letter: r.status === 'single' ? r.choice : '', status: r.status, marked: r.marked || [], crop: r.crop || '' }; })
+    };
+    await saveExam(false);
+    renderGroups && renderGroups();
+    renderKeySummary(); renderQ();
+    toast(`Key paper read and removed from the student list (${S.students.length} student(s) left). Check the key and confirm it.`, 'good');
+  }
+
+  // fallback when the key ID could not be read: the teacher names the key paper
+  async function useStudentAsKey(stuId) {
+    const stu = S.students.find(s => s.id === stuId); if (!stu) return;
+    await takeKeyPaper(stu, 'Chosen by you as the key paper.');
+  }
+
+  // ---- Auto key ----
+  const AUTO_MIN = 3;
+  async function ensureModel() {
+    const st = S.settings, ai = st.ai;
+    if (!ai.models.length && !ai.model) {
+      const r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiModels' });
+      if (!r.ok) throw new Error('Could not load models: ' + r.error);
+      ai.models = r.models; await saveSettings();
+    }
+    const model = AI.modelOf(ai);
+    if (!model) throw new Error('No Gemini model available.');
+    return model;
+  }
+  const confOf = (agree, tie, n) => !n ? 'none' : tie ? 'tie' : agree >= 0.8 ? 'high' : agree >= 0.6 ? 'medium' : 'low';
+
+  function autoMc(studs) {
+    return S.exam.mc.map(q => {
+      const dist = {}; q.choices.forEach((c, k) => { dist[Layout.LETTERS[k]] = 0; });
+      let n = 0, blank = 0, other = 0;
+      studs.forEach(st => { const r = gradeOf(st).mc[q.id]; if (r && r.answer && dist[r.answer] !== undefined) { dist[r.answer]++; n++; } else if (r && r.state === 'blank') blank++; else other++; });
+      const ranked = Object.entries(dist).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+      const top = ranked[0] ? ranked[0][1] : 0, tie = n > 0 && ranked[1] && ranked[1][1] === top;
+      const agree = n ? top / n : 0;
+      return { qid: q.id, letter: n && !tie ? ranked[0][0] : '', agree, top, n, dist, blank, other, tie, conf: confOf(agree, tie, n) };
+    });
+  }
+
+  async function buildAutoKey() {
+    const e = S.exam, h = e.keyHold, st = S.settings;
+    const studs = S.students.slice().sort(keySort);
+    if (studs.length < AUTO_MIN) { toast(`Scan at least ${AUTO_MIN} student papers first.`, 'bad'); return; }
+    const prog = $('#keyAutoProg'); const say = t => { if (prog) prog.textContent = t; };
+    const btn = $('#keyAutoBuild'); if (btn) btn.disabled = true;
+    const mc = autoMc(studs);
+    const draft = { source: 'auto', at: Date.now(), n: studs.length, mc, sa: [] };
+    h.draft = draft;
+    // written answers: the strongest papers (by the proposed multiple-choice key) go to the AI as examples of what the class wrote
+    const score = stu => e.mc.reduce((a, q, i) => a + (mc[i].letter && gradeOf(stu).mc[q.id].answer === mc[i].letter ? 1 : 0), 0);
+    const ranked = studs.slice().sort((a, b) => score(b) - score(a) || a.key - b.key);
+    const canAI = cloudOk();
+    let model = '';
+    if (e.sa.length && canAI) { try { model = await ensureModel(); } catch (err) { say(err.message); } }
+    for (let i = 0; i < e.sa.length; i++) {
+      const q = e.sa[i], row = { qid: q.id, answer: '', rubric: '', confidence: '', note: '', status: 'pending', error: '', n: 0 };
+      draft.sa.push(row);
+      if (!canAI || !model) { row.status = 'off'; row.error = canAI ? 'No AI model available.' : 'The server is not set up, so the AI cannot propose a key. Type the key in Setup or upload a key copy.'; continue; }
+      const crops = [];
+      for (const stu of ranked) {
+        if (crops.length >= 4) break;
+        const { lq, scan } = saPage(stu, q);
+        if (scan && lq) crops.push(AI.boxCrop(await imgOf(scan), lq));
+      }
+      row.n = crops.length;
+      if (!crops.length) { row.status = 'error'; row.error = 'No scanned answer for this question.'; continue; }
+      for (let attempt = 0; attempt < 4; attempt++) {
+        say(`Asking the AI for written question ${i + 1} of ${e.sa.length}...`);
+        await AI.pace(st.ai.rpm, () => false);
+        await AI.bump();
+        let r;
+        try { r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiKey', model, prompt: q.prompt || '', maxPoints: +q.max || 0, typedKey: q.modelAnswer || q.key || '', images: crops.map(c => c.b64) }); }
+        catch (err) { r = { ok: false, error: 'Network error: ' + err.message }; }
+        if (!r.ok && r.rateLimited && !r.dailyQuota && attempt < 3) { const secs = Math.min(60, Math.max(2, +r.retryAfter || 10)); say(`Rate limited by Google, retrying in ${secs} s...`); await U.sleep(secs * 1000); AI.resetPace(); continue; }
+        if (!r.ok) { row.status = 'error'; row.error = r.error || 'AI error'; break; }
+        row.status = 'ok'; row.answer = r.result.answer || ''; row.confidence = r.result.confidence || 'low'; row.note = r.result.note || '';
+        row.rubric = (r.result.rubric || []).map(x => `${U.fmt(x.points)} pt${x.points === 1 ? '' : 's'} ${x.item}`).join('; ');
+        break;
+      }
+    }
+    say('');
+    await saveExam(false);
+    renderKeySummary();
+  }
+
+  // ---- the proposal / confirmation panel ----
+  function holdPanel() {
+    const e = S.exam, h = e.keyHold, d = h.draft;
+    const card = el('div', { class: 'card warn', id: 'keyHold' });
+    const title = h.mode === 'scans' ? 'Key in the scans' : 'Auto key';
+    card.appendChild(el('h3', {}, title + ': nothing is graded until you confirm the key'));
+    if (!d) {
+      if (h.mode === 'scans') {
+        card.appendChild(el('p', { class: 'small', id: 'keyHoldHelp' }, `On the key copy, bubble the student ID ${keyZeroId()} (all zeros) on the cover, shade the correct bubbles and write the model answer and rubric in each written box. Scan it together with the student papers, anywhere in the pile. The paper with ID ${keyZeroId()} is the key: it is removed from the student list, read, and shown here for your confirmation.`));
+        if (h.note) card.appendChild(el('p', { class: 'small warntext', id: 'keyHoldNote' }, h.note));
+        if (S.students.length) {
+          const sel = el('select', { id: 'keyPickStu', 'aria-label': 'Paper to use as the key' }, el('option', { value: '' }, 'Key paper not recognised? Choose it here'),
+            S.students.slice().sort(keySort).map(st => { const g = gradeOf(st); return el('option', { value: st.id }, `${g.name || g.id || 'no ID read'} (ID ${g.id || '?'}, ${Object.keys(g.pages).length} page(s))`); }));
+          card.appendChild(el('div', { class: 'row wrap' }, sel, el('button', { class: 'btn small', id: 'keyPickGo', onclick: () => { if (sel.value) useStudentAsKey(sel.value).catch(keyErr); } }, 'Use as the key paper')));
+        }
+      } else {
+        const n = S.students.length;
+        card.appendChild(el('p', { class: 'small', id: 'keyHoldHelp' }, 'Scan the student papers (or use the papers already scanned). Multiple choice: the most common answer to each question becomes the proposed key, with the share of papers that agree. Written answers: the AI reads a few of the strongest answers and proposes a model answer and rubric. You confirm or edit everything before grading starts.'));
+        card.appendChild(el('div', { class: 'row wrap' },
+          el('button', { class: 'btn primary', id: 'keyAutoBuild', disabled: n < AUTO_MIN, onclick: () => buildAutoKey().catch(keyErr) }, `Build the key from ${n} scanned paper(s)`),
+          n < AUTO_MIN ? el('span', { class: 'small muted' }, `Needs at least ${AUTO_MIN} papers.`) : null,
+          el('span', { class: 'small muted', id: 'keyAutoProg' })));
+      }
+      card.appendChild(el('div', { class: 'row' }, el('button', { class: 'btn small', id: 'keyOff', onclick: () => disarmKey('Key option turned off. The key did not change.') }, 'Turn off')));
+      return card;
+    }
+    // proposal
+    const auto = d.source === 'auto';
+    card.appendChild(el('p', { class: 'small', id: 'keyDraftInfo' }, auto
+      ? `Proposed from ${d.n} student papers. ${d.n < 10 ? `With only ${d.n} papers the agreement figures are weak evidence: check every answer. ` : ''}${d.stale ? 'Papers were added after this was built: build it again to include them. ' : ''}Edit anything, then confirm.`
+      : `Read from the key paper (${d.label}). Check every answer, then confirm.`));
+    const confirm = el('button', { class: 'btn primary', id: 'keyConfirm', onclick: () => confirmKey().catch(keyErr) }, 'Confirm key and start grading');
+    const upd = () => { const miss = d.mc.filter(r => !r.letter).length; confirm.disabled = miss > 0; const m = card.querySelector('#keyMissing'); if (m) m.textContent = miss ? `${miss} question(s) still need an answer.` : ''; };
+    const grid = el('div', { class: 'keygrid', id: 'keyGrid' });
+    d.mc.forEach((r, i) => {
+      const q = e.mc.find(x => x.id === r.qid);
+      const sel = el('select', { 'data-key-q': i + 1, 'aria-label': `Key answer for question ${i + 1}` }, el('option', { value: '' }, '?'),
+        q.choices.map((c, k) => el('option', { value: Layout.LETTERS[k], selected: r.letter === Layout.LETTERS[k] }, Layout.LETTERS[k])));
+      sel.onchange = async () => { r.letter = sel.value; row.classList.toggle('keyneeds', !r.letter); upd(); await saveExam(false); };
+      let info;
+      if (auto) {
+        const dist = Object.entries(r.dist).map(([k, v]) => `${k} ${v}`).join('  ');
+        info = el('span', { class: 'small' }, r.n ? `${Math.round(r.agree * 100)}% agree (${r.top} of ${r.n})` : 'no readable answers', el('span', { class: 'badge ' + (r.conf === 'high' ? '' : r.conf === 'medium' ? 'mid' : 'bad'), 'data-conf': r.conf }, r.conf === 'tie' ? 'tie: choose' : r.conf === 'none' ? 'choose' : r.conf), el('span', { class: 'small muted' }, dist));
+      } else info = el('span', { class: 'small' }, r.status === 'single' ? 'read from the shaded bubble' : (r.status === 'missing' ? 'page not on the key paper' : r.status === 'blank' ? 'no bubble shaded' : r.status === 'multiple' ? `several bubbles shaded (${(r.marked || []).join(', ')})` : 'unclear mark'), r.status !== 'single' ? el('span', { class: 'badge bad' }, 'check') : null);
+      const row = el('div', { class: 'keyrow' + (r.letter ? '' : ' keyneeds'), 'data-q': i + 1 }, el('strong', {}, `Q${i + 1}`), sel, info, r.crop ? el('img', { class: 'keycrop', src: r.crop, alt: `Key paper, question ${i + 1}` }) : null);
+      grid.appendChild(row);
+    });
+    if (e.mc.length) { card.appendChild(el('h4', {}, 'Multiple choice')); card.appendChild(grid); }
+    if (e.sa.length) {
+      card.appendChild(el('h4', {}, 'Written answers'));
+      if (auto) {
+        d.sa.forEach((r, i) => {
+          const q = e.sa.find(x => x.id === r.qid);
+          const conf = r.status === 'ok' ? el('span', { class: 'badge ' + (r.confidence === 'high' ? '' : r.confidence === 'medium' ? 'mid' : 'bad'), 'data-conf': r.confidence }, 'AI confidence: ' + r.confidence) : el('span', { class: 'badge bad' }, r.status === 'off' ? 'no AI' : 'AI failed');
+          const ans = el('textarea', { rows: 3, 'data-key-sa': i + 1, 'aria-label': `Model answer for written question ${i + 1}` }); ans.value = r.answer;
+          const rub = el('textarea', { rows: 2, 'data-key-rubric': i + 1, 'aria-label': `Rubric for written question ${i + 1}` }); rub.value = r.rubric;
+          ans.oninput = () => { r.answer = ans.value; }; rub.oninput = () => { r.rubric = rub.value; };
+          ans.onchange = rub.onchange = () => saveExam(false);
+          card.appendChild(el('div', { class: 'keysa', 'data-sa': i + 1 }, el('div', { class: 'row wrap tight' }, el('strong', {}, `SA${i + 1} (${U.fmt(q.max)} pts)`), conf, r.n ? el('span', { class: 'small muted' }, `from ${r.n} answers`) : null),
+            r.error ? el('p', { class: 'small warntext' }, r.error) : null, r.note ? el('p', { class: 'small muted' }, r.note) : null,
+            el('label', { class: 'small' }, 'Model answer', ans), el('label', { class: 'small' }, 'Rubric (points per element)', rub)));
+        });
+      } else {
+        card.appendChild(el('div', { class: 'keythumbs', id: 'keyDraftThumbs' }, e.sa.map((q, i) => {
+          const k = d.keyScan.sa[q.id];
+          return el('figure', { class: 'keythumb', 'data-sa': i + 1 }, k ? el('img', { src: 'data:image/jpeg;base64,' + k.b64, alt: `Key and rubric for SA${i + 1}` }) : el('div', { class: 'nothumb' }, 'no key image'),
+            el('figcaption', {}, `SA${i + 1} (${U.fmt(q.max)} pts)` + (k ? '' : ': not on the key paper; typed key only')));
+        })));
+      }
+    }
+    if ((d.warnings || []).length) card.appendChild(el('ul', { class: 'warnlist small', id: 'keyDraftWarnings' }, d.warnings.map(w => el('li', {}, w))));
+    card.appendChild(el('div', { class: 'row wrap' }, confirm,
+      auto ? el('button', { class: 'btn', id: 'keyRebuild', onclick: () => buildAutoKey().catch(keyErr) }, 'Build again') : null,
+      el('button', { class: 'btn', id: 'keyDiscard', onclick: async () => { if (auto) { h.draft = null; await saveExam(false); renderKeySummary(); } else await disarmKey('Key paper discarded. The key did not change.'); } }, auto ? 'Discard proposal' : 'Discard'),
+      el('span', { class: 'small warntext', id: 'keyMissing' }), el('span', { class: 'small muted', id: 'keyAutoProg' })));
+    upd();
+    return card;
+  }
+
+  async function confirmKey() {
+    const e = S.exam, h = e.keyHold, d = h && h.draft; if (!d) return;
+    if (d.mc.some(r => !r.letter)) { toast('Choose an answer for every multiple-choice question first.', 'bad'); return; }
+    const now = Date.now();
+    d.mc.forEach(r => { const q = e.mc.find(x => x.id === r.qid); q.answer = r.letter; });
+    if (d.source === 'scans') {
+      const ks = d.keyScan;
+      d.mc.forEach(r => { if (ks.mc[r.qid].status !== 'single') ks.mc[r.qid].confirmed = r.letter; });
+      e.keyScan = ks; e.keySource = { type: 'scans', at: now };
+    } else {
+      d.sa.forEach(r => { const q = e.sa.find(x => x.id === r.qid); if (r.answer.trim()) q.modelAnswer = r.answer.trim(); if (r.rubric.trim()) q.rubric = r.rubric.trim(); });
+      delete e.keyScan; e.keySource = { type: 'auto', at: now, n: d.n };
+    }
+    e.keyHold = null;
+    await saveExam(false);
+    await keyChanged(d.source === 'scans' ? 'Key confirmed' : 'Key confirmed (built from the scans)');
+    autoApproveSoon(S.students);
+  }
+
+  // rectified key pages -> key record: [{ pn, img (canvas/image of the rectified page), mc (OMR result per question) }]
+  function buildKeyScan(items, warnings) {
+    const lay = L(), e = S.exam;
+    const ks = { at: Date.now(), pages: items.map(i => i.pn).sort((a, b) => a - b), mc: {}, sa: {}, warnings };
+    for (const it of items) {
+      const pn = it.pn;
+      if (lay.mc.some(q => q.page === pn)) {
+        for (const [qid, r] of Object.entries(it.mc)) {
+          const lq = lay.mc.find(m => m.qid === qid); if (!lq) continue;
+          const rec = { status: r.status, choice: r.choice, marked: r.marked, ds: r.ds };
+          if (r.status !== 'single') rec.crop = cropCanvas(it.img, lq.block.x - 0.5, lq.top - 1.5, lq.block.w + 0.5, lq.h + 1, 0.6).toDataURL('image/jpeg', 0.75);
+          ks.mc[qid] = rec;
+        }
+      }
+      lay.sa.filter(sq => sq.page === pn).forEach(lq => { ks.sa[lq.qid] = AI.boxCrop(it.img, lq); });
+    }
+    const got = new Set(ks.pages);
+    const missingPages = [];
+    for (let pn = lay.cover.compact ? 1 : 2; pn <= lay.pageCount; pn++) if (!got.has(pn) && !Layout.ungradedPage(lay, pn)) missingPages.push(pn);
+    if (missingPages.length) warnings.push(`Key page(s) ${missingPages.join(', ')} not found.`);
+    e.mc.forEach(q => { if (!ks.mc[q.id]) ks.mc[q.id] = { status: 'missing', choice: null, marked: [] }; });
+    return ks;
   }
 
   async function ingestKey(files) {
@@ -1133,32 +1521,14 @@
       });
     }
     if (p) p.textContent = 'Reading the key...';
-    const ks = { at: Date.now(), pages: Object.keys(got).map(Number).sort((a, b) => a - b), mc: {}, sa: {}, warnings };
-    for (const [pg, { c, rg }] of Object.entries(got)) {
-      const pn = +pg;
-      if (lay.mc.some(q => q.page === pn)) {
-        const a = CV.analyzePage(rg, lay, pn, S.settings.omr);
-        for (const [qid, r] of Object.entries(a.mc)) {
-          const lq = lay.mc.find(m => m.qid === qid);
-          const rec = { status: r.status, choice: r.choice, marked: r.marked, ds: r.ds };
-          if (r.status !== 'single') rec.crop = cropCanvas(c, lq.block.x - 0.5, lq.top - 1.5, lq.block.w + 0.5, lq.h + 1, 0.6).toDataURL('image/jpeg', 0.75);
-          ks.mc[qid] = rec;
-        }
-      }
-      lay.sa.filter(sq => sq.page === pn).forEach(lq => { ks.sa[lq.qid] = AI.boxCrop(c, lq); });
-    }
-    const missingPages = [];
-    for (let pn = lay.cover.compact ? 1 : 2; pn <= lay.pageCount; pn++) if (!got[pn] && !Layout.ungradedPage(lay, pn)) missingPages.push(pn);
-    if (missingPages.length) warnings.push(`Key page(s) ${missingPages.join(', ')} not found in the upload.`);
-    e.mc.forEach(q => {
-      if (!ks.mc[q.id]) ks.mc[q.id] = { status: 'missing', choice: null, marked: [] };
-      const r = ks.mc[q.id];
-      if (r.status === 'single') q.answer = r.choice;
-    });
-    e.keyScan = ks;
+    const items = Object.entries(got).map(([pn, { c, rg }]) => ({ pn: +pn, img: c, mc: lay.mc.some(q => q.page === +pn) ? CV.analyzePage(rg, lay, +pn, S.settings.omr).mc : {} }));
+    const ks = buildKeyScan(items, warnings);
+    e.mc.forEach(q => { const r = ks.mc[q.id]; if (r.status === 'single') q.answer = r.choice; });
+    e.keyScan = ks; e.keySource = { type: 'upload', at: ks.at }; e.keyHold = null;
     await saveExam(false);
     const nRead = e.mc.filter(q => ks.mc[q.id].status === 'single').length;
     if (p) p.textContent = `Key read: ${nRead} of ${e.mc.length} multiple-choice answers, ${Object.keys(ks.sa).length} of ${e.sa.length} written-answer keys.`;
+    renderQ();
     keyChanged('Answer key uploaded');
   }
 
@@ -1530,7 +1900,8 @@
   // ---------------- Automatic AI grading queue (Gemini through the Apps Script server) ----------------
   // Runs in the background across views; its job list is stored so it resumes after a reload.
   const Q = { examId: null, jobs: [], total: 0, done: 0, running: false, pause: false, msg: '', blocked: '', finished: '' };
-  function aiReady() { const st = S.settings; return !!(st.cloudUrl && st.cloudToken); }
+  function cloudOk() { const st = S.settings; return !!(st.cloudUrl && Auth.ready(st)); }   // server address plus a sign-in (or, before the server is switched to sign-in, the shared token)
+  function aiReady() { return cloudOk(); }
   function aiOn() { return !!(S.settings.ai && S.settings.ai.enabled && aiReady()); }
   // answer drawings imported from the teacher's key copy (no key scan uploaded): one grayscale JPEG for the AI
   const KEYDRAW = new Map();
@@ -1602,6 +1973,7 @@
   }
 
   function renderQ() {
+    renderHoldBar();
     const box = $('#aiq'); if (!box) return;
     box.innerHTML = '';
     const active = Q.jobs.length > 0;
@@ -1613,7 +1985,7 @@
         el('button', { class: 'btn small', id: 'aiqHide', onclick: () => { Q.finished = ''; renderQ(); } }, 'Hide')));
       return;
     }
-    const why = !aiOn() ? 'paused: AI grading is off or the server is not set up (Settings)' : Q.blocked ? Q.blocked : Q.pause ? 'paused' : Q.msg;
+    const why = keyHoldOn() ? 'paused until the key is confirmed' : !aiOn() ? 'paused: AI grading is off or the server is not set up (Settings)' : Q.blocked ? Q.blocked : Q.pause ? 'paused' : Q.msg;
     box.appendChild(el('div', { class: 'aiqrow' },
       el('span', { id: 'aiqText' }, `AI grading written answers: ${Q.done} of ${Q.total}`),
       el('progress', { id: 'aiqProg', max: Math.max(1, Q.total), value: Q.done }),
@@ -1624,7 +1996,7 @@
   const setQ = t => { Q.msg = t; const m = $('#aiqMsg'); if (m && !Q.blocked && !Q.pause) m.textContent = t; };
 
   async function runQueue() {
-    if (Q.running || !Q.jobs.length || !aiOn() || Q.pause || Q.blocked) { renderQ(); return; }
+    if (Q.running || !Q.jobs.length || !aiOn() || Q.pause || Q.blocked || keyHoldOn()) { renderQ(); return; }
     const st = S.settings, ai = st.ai, examId = Q.examId;
     Q.running = true;
     let errorsInRow = 0;
@@ -1641,7 +2013,7 @@
       const cap = () => Math.max(1, +ai.dailyCap || AI.DEFAULTS.dailyCap);
       let warned = false;
       const retries = new Map();
-      while (Q.jobs.length && !Q.pause && aiOn() && S.exam && S.exam.id === examId) {
+      while (Q.jobs.length && !Q.pause && aiOn() && !keyHoldOn() && S.exam && S.exam.id === examId) {
         const job = Q.jobs[0];
         const stu = S.students.find(s => s.id === job.stu), q = S.exam.sa.find(x => x.id === job.q);
         const skip = () => { Q.jobs.shift(); Q.total = Math.max(Q.done, Q.total - 1); persistQ(); renderQ(); };
@@ -1827,7 +2199,7 @@
   const PAGECACHE = new Map();   // student id -> { stamp, urls: [jpeg data URLs] } (memory only)
   const AUTO = { set: new Set(), t: null };
   function autoApproveSoon(list) {
-    if (!S.settings.autoApprove || !S.exam) return;
+    if (!S.settings.autoApprove || !S.exam || keyHoldOn()) return;
     (list || []).forEach(s => AUTO.set.add(s.id));
     clearTimeout(AUTO.t);
     AUTO.t = setTimeout(() => {
@@ -1838,6 +2210,7 @@
   }
 
   async function approveStudents(list, auto = false) {
+    if (keyHoldOn()) { if (!auto) toast('Confirm the key first: nothing is approved while the key waits for confirmation.', 'bad'); return; }
     GEN.busy++;
     try { return await approveInner(list, auto); } finally { GEN.busy--; }
   }
@@ -1890,7 +2263,7 @@
       setGen(`Student PDF ${i + 1} of ${graded.length}: ${g.name || g.id || 'student'}`);
       const urls = await studentUrls(stu);
       const doc = Export.newDoc();
-      doc.setProperties({ title: `${e.title} - ${g.name || g.id}`, creator: 'Exam Grader' });
+      doc.setProperties({ title: `${e.title} - ${g.name || g.id}`, creator: 'Exam Tool' });
       urls.forEach((u, k) => Export.addJpegPage(doc, u, k === 0));
       out.students[stu.id] = { name, blob: doc.output('blob'), stamp: stu.approvedAt, total: g.total };
       fresh.push(stu.id);
@@ -1900,7 +2273,7 @@
     if (graded.length) {
       setGen('Building the class PDF...');
       const doc = Export.newDoc();
-      doc.setProperties({ title: e.title + ' - class', creator: 'Exam Grader' });
+      doc.setProperties({ title: e.title + ' - class', creator: 'Exam Tool' });
       for (let i = 0; i < graded.length; i++) {
         setGen(`Class PDF: student ${i + 1} of ${graded.length}`);
         const urls = await studentUrls(graded[i].stu);
@@ -1914,7 +2287,7 @@
     } else { delete out.classPdf; delete out.csv; delete out.xlsx; }
     out.at = Date.now(); out.count = graded.length; out.fresh = fresh.length;
     out.cloud = null;
-    if (graded.length && st.cloudUrl && st.cloudToken) {
+    if (graded.length && cloudOk()) {
       const exam = { id: e.id, title: e.title, course: e.course, school: e.school, version: e.version };
       const b64 = async blob => (await U.blobToDataURL(blob)).split(',')[1];
       try {
@@ -2036,7 +2409,7 @@
   async function exportCombined(graded) {
     const p = $('#exportProgress');
     const doc = Export.newDoc();
-    doc.setProperties({ title: S.exam.title + ' - class', creator: 'Exam Grader' });
+    doc.setProperties({ title: S.exam.title + ' - class', creator: 'Exam Tool' });
     let first = true;
     for (let i = 0; i < graded.length; i++) {
       p.textContent = `Rendering student ${i + 1} / ${graded.length}`;
@@ -2072,7 +2445,7 @@
   }
   async function cloudSave(graded) {
     const st = S.settings, p = $('#exportProgress');
-    if (!st.cloudUrl) { toast('Set the Apps Script web app URL in Settings first', 'bad'); go('settings'); return; }
+    if (!cloudOk()) { toast('Set the Exam Tool server address in Settings first', 'bad'); go('settings'); return; }
     const exam = { id: S.exam.id, title: S.exam.title, course: S.exam.course, school: S.exam.school, version: S.exam.version };
     try {
       for (let i = 0; i < graded.length; i++) {
@@ -2104,9 +2477,10 @@
       el('button', { class: 'btn small', onclick: () => { st.omr = { ...CV.DEFAULT_TH }; saveSettings(); go('settings'); } }, 'Reset defaults')));
     const cloudMsg = el('span', { class: 'small', id: 'cloudMsg' });
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Google Drive / Sheets (optional)'),
-      el('p', { class: 'small muted' }, 'Deploy the provided Apps Script (server/Code.gs) as a web app, then paste its URL and the shared token here. Without it, everything stays on this device.'),
+      el('p', { class: 'small muted', id: 'signedInAs' }, Auth.session() && !Auth.session().legacy ? `Signed in as ${Auth.name()}. The server accepts only your account.` : 'The server is not switched to sign-in yet (shared-token mode). See server/README.md, step "Switch the server to sign-in".'),
+      el('p', { class: 'small muted' }, 'Deploy the provided Apps Script (server/Code.gs) as a web app and enter its address here. Without it, everything stays on this device.'),
       field('Apps Script web app URL', sInp('cloudUrl', { id: 's_cloudUrl', autocomplete: 'off', name: 'eg-server-url', placeholder: 'https://script.google.com/macros/s/.../exec' })),
-      field('Shared token', sInp('cloudToken', { id: 's_cloudToken', type: 'password', autocomplete: 'new-password', name: 'eg-shared-token' })),
+      Auth.session() && Auth.session().legacy ? field('Shared token (only until the server is switched to sign-in)', sInp('cloudToken', { id: 's_cloudToken', type: 'password', autocomplete: 'new-password', name: 'eg-shared-token' })) : null,
       el('div', { class: 'row' }, el('button', { class: 'btn', id: 'btnPing', onclick: async () => {
         cloudMsg.textContent = 'Testing...';
         try { const r = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'ping' }); cloudMsg.textContent = 'Connected: ' + (r.message || 'ok'); }
@@ -2136,7 +2510,7 @@
   async function aiSettingsCard() {
     const st = S.settings, ai = st.ai;
     const card = el('div', { class: 'card', id: 'aiSettings' }, el('h3', {}, 'AI grading of written answers (Google Gemini)'));
-    if (!aiReady()) card.appendChild(el('p', { class: 'small warntext', id: 'aiNeedServer' }, 'Needs the Apps Script URL and token above, with a GEMINI_KEY script property on that server.'));
+    if (!aiReady()) card.appendChild(el('p', { class: 'small warntext', id: 'aiNeedServer' }, 'Needs the server address above and a sign-in, with a GEMINI_KEY script property on that server.'));
     const on = el('input', { type: 'checkbox', id: 'ai_on', checked: !!ai.enabled });
     on.onchange = () => { ai.enabled = on.checked; saveSettings(); if (ai.enabled) { enqueueMissing(); runQueue(); } else renderQ(); };
     const sel = el('select', { id: 'ai_model' });
@@ -2191,7 +2565,7 @@
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
-      if (data.app !== 'examgrader') throw new Error('Not an Exam Grader backup');
+      if (data.app !== 'examgrader') throw new Error('Not an Exam Tool backup');
       for (const e of data.exams || []) await DB.put('exams', e);
       for (const s of data.students || []) await DB.put('students', s);
       for (const s of data.scans || []) { if (typeof s.blob === 'string') s.blob = await U.dataURLToBlob(s.blob); await DB.put('scans', s); }
@@ -2207,7 +2581,7 @@
       ['Make the exam', 'Exam template: choose the number of questions and download the Word template (it looks like the printed exam, bubbles included), type the questions in its grey boxes, pick each correct answer from the drop-down, then Upload filled template; it is read without AI. Or click Make exam to type the questions in the app with a live preview, or Upload my exam (Word, PDF, text or page photos) to convert an exam in another format (AI only if the parser cannot read it). Check the imported questions, then Create exam. Always print from the app (Print / download exam PDF), not the Word file: the app prints the exact bubble positions. Download answer key PDF gives the key. Figures are not copied: add them by hand.'],
       ['Set up exam', 'Exams > New exam. Enter school, course, title, date, version and the number of student-ID digits. Add multiple-choice questions (one by one or with Bulk paste) with points, and written-response questions with maximum points and box height. Typed model answers and rubrics are optional.'],
       ['Print', 'Print > check the preflight result > Download exam PDF. Print at actual size on US Letter.'],
-      ['Upload key', 'Take one blank copy, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside every written-answer box. Setup or Scan > Upload key (PDF or photos, any page order). The app reads the multiple-choice key from the bubbles and keeps each box as that question\'s key and rubric. Confirm any key answers it could not read. Uploading a new key regrades everything.'],
+      ['Answer key', 'Four ways, all on Setup or Scan. Upload key: take one blank copy, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside every written-answer box. Setup or Scan > Upload key (PDF or photos, any page order). The app reads the multiple-choice key from the bubbles and keeps each box as that question\'s key and rubric. Confirm any key answers it could not read. Load key: copy the key of another exam saved on this device (differences are shown before it is applied). Key in the scans: bubble the student ID 0000000 (all zeros) on the filled key, scan it with the student papers; the app finds it, removes it from the student list, reads it and shows the key for confirmation. Auto key: the app proposes the key from the students\' scanned work (multiple choice by agreement between papers, written answers by AI) and shows the agreement or AI confidence for each question. Key in the scans and Auto key grade nothing until you confirm the key. A new key regrades everything.'],
       ['Scan students', 'Scan > Upload student scans (scanner PDFs or photos; one file per student or the whole class) or use the camera. Everything is graded automatically: bubbles are read and marked, and when AI grading is set up (Settings), every written answer is graded by AI in the background with red-pen marks, points and a comment. The progress bar under the menu shows the queue; it keeps going while you move around and resumes after a reload.'],
       ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by AI or by you. "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or illegible AI grades (illegible answers get 0 until you change them). Open any student or question to change points, comments or marks; your changes mark the item as teacher-graded. Use "Re-run AI on this question" if needed.'],
       ['Approve', 'Results > Approve all (or Approve per student). Approving generates each student\'s marked PDF, the combined class PDF and the Excel and CSV gradebooks, and saves them to Google Drive / Sheets when the server is set up; otherwise use Download all (ZIP). Editing an approved student sets it back to Draft; approve again to regenerate. Settings > Approval can auto-approve students with no flags.'],

@@ -1,4 +1,4 @@
-/* Exam Grader - scoring, student grouping and gradebook rows */
+/* Exam Tool - scoring, student grouping and gradebook rows */
 'use strict';
 
 const Grade = (() => {

@@ -1,4 +1,4 @@
-/* Exam Grader - PDF / CSV / XLSX export and optional Google Apps Script cloud saving */
+/* Exam Tool - PDF / CSV / XLSX export and optional Google Apps Script cloud saving */
 'use strict';
 
 const Export = (() => {
@@ -22,7 +22,7 @@ const Export = (() => {
   // pages: array of canvases (one per exam page, in order)
   function pdfFromCanvases(canvases, title) {
     const doc = newDoc();
-    doc.setProperties({ title: title || 'Graded exam', creator: 'Exam Grader' });
+    doc.setProperties({ title: title || 'Graded exam', creator: 'Exam Tool' });
     canvases.forEach((c, i) => addCanvasPage(doc, c, i === 0));
     return doc;
   }
@@ -48,11 +48,11 @@ const Export = (() => {
 
   // ---------- Cloud (Google Apps Script web app) ----------
   async function cloudPost(url, token, payload) {
-    const body = JSON.stringify({ token: token || '', ...payload });
+    const body = JSON.stringify({ ...Auth.fields(token), ...payload });
     const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body, redirect: 'follow' });
     const txt = await r.text();
     let j; try { j = JSON.parse(txt); } catch (e) { throw new Error('Server did not return JSON: ' + txt.slice(0, 120)); }
-    if (!j.ok) throw new Error(j.error || 'Server error');
+    if (!j.ok) { Auth.rejected(j); throw new Error(j.error || 'Server error'); }
     return j;
   }
 

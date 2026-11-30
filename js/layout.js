@@ -1,4 +1,4 @@
-/* Exam Grader - layout manifest (mm) and print-ready template PDF (jsPDF) */
+/* Exam Tool - layout manifest (mm) and print-ready template PDF (jsPDF) */
 'use strict';
 
 const Layout = (() => {
@@ -690,7 +690,7 @@ const Layout = (() => {
     const PT = 25.4 / 72;
     const key = !!opts.key;
     const doc = new jsPDF({ unit: 'mm', format: 'letter', compress: true });
-    doc.setProperties({ title: (exam.title || 'Exam') + (key ? ' - Answer Key' : ''), creator: 'Exam Grader' });
+    doc.setProperties({ title: (exam.title || 'Exam') + (key ? ' - Answer Key' : ''), creator: 'Exam Tool' });
     const correct = {};
     (exam.mc || []).forEach(q => { correct[q.id] = q.answer; });
     for (let p = 1; p <= L.pageCount; p++) {

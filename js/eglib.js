@@ -1,4 +1,4 @@
-/* Exam Grader - small library entry for other pages on the same origin (class sites). See CLASS_SITE_API.md.
+/* Exam Tool - small library entry for other pages on the same origin (class sites). See CLASS_SITE_API.md.
    Load after jsPDF, js/util.js, js/layout.js, js/cv.js and js/grade.js. Exposes window.EGLib; reuses the app's own modules. */
 'use strict';
 

@@ -1,4 +1,4 @@
-/* Exam Grader - hand-drawn style red pen annotations on rectified pages */
+/* Exam Tool - hand-drawn style red pen annotations on rectified pages */
 'use strict';
 
 const Annot = (() => {

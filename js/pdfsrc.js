@@ -1,4 +1,4 @@
-/* Exam Grader - "original look" reader for PDF exams.
+/* Exam Tool - "original look" reader for PDF exams.
  * Finds the questions, choice labels, figures and non-question pages of a typed PDF from its text layer and its image
  * positions (pdf.js), then cuts each question stem and each choice out of a 200 dpi render of the page, so the printed
  * exam shows the teacher's own typesetting (superscripts, subscripts, symbols, drawings) next to the app's bubbles.

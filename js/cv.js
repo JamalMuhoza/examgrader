@@ -1,4 +1,4 @@
-/* Exam Grader - deterministic computer vision (no AI): markers, homography, warp, page code, OMR */
+/* Exam Tool - deterministic computer vision (no AI): markers, homography, warp, page code, OMR */
 'use strict';
 
 const CV = (() => {
