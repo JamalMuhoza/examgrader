@@ -15,7 +15,9 @@
   <div id="gate" class="gate hidden" role="main" aria-label="Sign in"></div>
   <header class="topbar">
     <div class="brand"><img src="icons/icon.svg" alt="" width="28" height="28"><span>Exam Tool</span><small class="tagline">grader and creator</small></div>
-    <div class="topright"><select id="examPick" aria-label="Current exam"></select><button type="button" class="btn small signout hidden" id="btnSignOut">Sign out</button></div>
+    <div class="topright"><select id="examPick" aria-label="Current exam"></select>
+      <div id="saveBar" class="savebar hidden"><button type="button" class="btn small primary" id="btnSave" title="Save now (Ctrl+S)">Save</button><div class="savestatus" role="status" aria-live="polite"><span id="saveDev"></span><span id="saveDrive"></span></div></div>
+      <button type="button" class="btn small signout hidden" id="btnSignOut">Sign out</button></div>
   </header>
   <nav id="nav" aria-label="Sections"></nav>
   <div id="keyhold" class="aiq keyholdbar hidden" role="status" aria-live="polite"></div>
@@ -35,6 +37,7 @@
   <script src="js/annot.js"></script>
   <script src="js/grade.js"></script>
   <script src="js/export.js"></script>
+  <script src="js/sync.js"></script>
   <script src="js/ai.js"></script>
   <script src="js/pdfsrc.js"></script>
   <script src="js/maker.js"></script>
