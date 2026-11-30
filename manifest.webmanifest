@@ -1,7 +1,7 @@
 {
-  "name": "Exam Grader",
-  "short_name": "Exam Grader",
-  "description": "Print paper exams with bubbles, scan them with the camera, grade and export marked PDFs.",
+  "name": "Exam Tool",
+  "short_name": "Exam Tool",
+  "description": "Exam Tool, a grader and creator: print paper exams with bubbles, scan them with the camera, grade and export marked PDFs.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

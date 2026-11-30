@@ -1,6 +1,8 @@
-# Exam Grader: class-site API
+# Exam Tool: class-site API
 
-A page on the same origin (for example `/iob/`, `/bio1/`, `/introchem/`) can print and read the same pages as the Exam Grader app at `/examgrader/`. It loads the app's own modules by URL; nothing is copied.
+Note: Exam Tool now opens on a sign-in screen (the instructor's class email and password). A class page that opens the app lands on that screen first; once signed in on this browser the hand-off works as described below.
+
+A page on the same origin (for example `/iob/`, `/bio1/`, `/introchem/`) can print and read the same pages as the Exam Tool app at `/examgrader/`. It loads the app's own modules by URL; nothing is copied.
 
 ## 1. Scripts to load (in this order)
 

@@ -269,3 +269,29 @@ a.btn { text-decoration: none; }
 .impcrop.fig { border: 1px dashed var(--line); }
 .mc-preview { border-left: 3px solid var(--line); padding: 4px 8px; margin-top: 6px; min-width: 0; overflow-wrap: anywhere; }
 .figwrap { display: inline-flex; gap: 6px; align-items: flex-end; margin: 4px 6px 4px 0; max-width: 100%; }
+
+/* sign-in screen: nothing else is shown until signed in */
+body.locked .topbar, body.locked #nav, body.locked #view, body.locked #aiq, body.locked #keyhold, body.locked #toasts { display: none !important; }
+.gate { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; background: var(--bg); }
+.gatebox { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px; width: 100%; max-width: 400px; display: flex; flex-direction: column; gap: 8px; }
+.gatebox h1 { margin: 4px 0 0; font-size: 26px; color: var(--green); }
+.gatebox p { margin: 0 0 6px; }
+.gatebox label { font-size: 13.5px; color: var(--muted); margin-top: 6px; }
+.gatebox .btn { margin-top: 12px; justify-content: center; }
+.gateerr { color: var(--bad); font-size: 14px; min-height: 18px; }
+.topright { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.tagline { font-weight: 400; font-size: 12px; opacity: .8; margin-left: 2px; }
+.signout { background: rgba(255,255,255,.14); color: #fff; border-color: rgba(255,255,255,.4); }
+@media (max-width: 560px) { .tagline { display: none; } }
+
+/* key options: confirmation of a proposed key */
+.keyholdbar { position: static; }
+.keygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 6px 14px; margin: 6px 0 10px; }
+.keyrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; border: 1px solid transparent; min-width: 0; }
+.keyrow select { width: 64px; }
+.keyrow.keyneeds { border-color: #f0d49e; background: #fff; }
+.keyrow .keycrop { max-width: 100%; }
+.keysa { border-top: 1px solid #f0d49e; padding: 8px 0; display: flex; flex-direction: column; gap: 6px; }
+.keysa label { display: flex; flex-direction: column; gap: 3px; }
+#keyHold h4 { margin: 10px 0 2px; }
+#keyLoad select { max-width: 100%; }
