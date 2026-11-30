@@ -7,7 +7,7 @@
 const Auth = (() => {
   const KEY = 'examtool_session';
   const DAYS = 7;                      // idle limit, like the class pages' instructor sign-in
-  const DEFAULT_SERVER = '';           // optional: the Exam Tool server address (Apps Script web app URL ending in /exec); otherwise asked once on the sign-in screen
+  const DEFAULT_SERVER = 'https://script.google.com/macros/s/AKfycbytdM6mTITD4lncZ7icqcHFpOywEtvx_jQhd-e010EQzgqRZbEmLvp8mX1wEfpGFO1h/exec';           // optional: the Exam Tool server address (Apps Script web app URL ending in /exec); otherwise asked once on the sign-in screen
   const TIMEOUT = 45000;
   let sess = null;
 
