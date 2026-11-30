@@ -27,6 +27,9 @@
     so.classList.remove('hidden'); so.title = 'Signed in as ' + Auth.name();
     so.onclick = () => { Auth.signOut(); location.reload(); };
     S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    Sync.init({ exam: () => S.exam, cloudOk, settings: () => S.settings, changed: what => { if (S.view === 'exams' && (what === 'listed' || what === 'pushed')) refreshExamsSoon(); } });
+    $('#btnSave').onclick = () => saveNow(true);
+    document.addEventListener('keydown', ev => { if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && String(ev.key).toLowerCase() === 's') { ev.preventDefault(); saveNow(true); } });
     const last = await DB.getKV('currentExam', null);
     if (last && S.exams.find(e => e.id === last)) await selectExam(last, false);
     buildNav();
@@ -38,6 +41,7 @@
       navigator.serviceWorker.register('sw.js').catch(() => { });
     }
     Annot.ensureFont();
+    Sync.start().catch(() => { });   // learns what is in Google Drive and queues exams that Drive does not have yet
   }
 
   function buildNav() {
@@ -52,7 +56,11 @@
   async function selectExam(id, render = true) {
     S.exam = await DB.get('exams', id);
     if (!S.exam) return;
-    if (!S.exam.layout) { S.exam.layout = Layout.compute(S.exam); await saveExam(false); }
+    if (!S.exam.layout) {   // a copy that came from Google Drive has no page layout yet: compute it, without counting it as a change
+      S.exam.layout = Layout.compute(S.exam); S.exam.layoutSig = geomSig(S.exam.layout);
+      await Sync.quietly(() => DB.put('exams', S.exam));
+      const k = S.exams.findIndex(x => x.id === S.exam.id); if (k >= 0) S.exams[k] = S.exam;
+    }
     S.scans = await DB.byExam('scans', id);
     S.students = await DB.byExam('students', id);
     S.session.studentId = null;
@@ -60,6 +68,8 @@
     PAGECACHE.clear();
     await DB.setKV('currentExam', id);
     if (render) buildNav();
+    Sync.devSaved(Math.max(S.exam.updated || 0, ...S.students.map(x => x.updated || 0)) || Date.now());
+    Sync.showFor(S.exam);
     await loadQueue();
   }
 
@@ -91,8 +101,21 @@
     const i = S.exams.findIndex(x => x.id === e.id);
     if (i >= 0) S.exams[i] = e; else S.exams.unshift(e);
   }
-  const saveSoon = (() => { let t; return () => { clearTimeout(t); t = setTimeout(async () => { await saveExam(); markSaved(); }, 350); }; })();
-  function markSaved() { const s = $('#saveState'); if (s) { s.textContent = 'Saved ' + new Date().toLocaleTimeString(); } }
+  let saveTimer = 0;
+  const saveSoon = () => { clearTimeout(saveTimer); saveTimer = setTimeout(async () => { saveTimer = 0; await saveExam(); markSaved(); }, 350); };
+  function markSaved() { Sync.devSaved(); }
+  // Save button, Ctrl+S: write the open exam to this device now, then to Google Drive now
+  async function saveNow(manual) {
+    if (!S.exam) { if (manual) toast('Open an exam first', 'bad'); return; }
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; await saveExam(); } else await saveExam(false);
+    Sync.devSaved();
+    const id = S.exam.id;
+    if (!cloudOk()) { if (manual) toast('Saved on this device. Google Drive is not set up (Settings).', ''); Sync.render(); return; }
+    const r = await Sync.pushNow(id, { force: true });
+    if (!manual) return r;
+    if (r.ok) toast('Saved on this device and to Google Drive', 'good'); else toast('Drive save failed: ' + r.error + ' (saved on this device)', 'bad');
+    return r;
+  }
   async function saveStudent(stu) { await DB.put('students', stu); }
   // any teacher change to a student's grading reopens an approved student as Draft
   function markDraft(stu) { if (stu && stu.status === 'approved') { stu.status = 'draft'; stu.reopenedAt = Date.now(); stu.approvedAt = null; } }
@@ -127,25 +150,137 @@
   }
 
   // ---------------- Exams list ----------------
-  function viewExams(v) {
+  const examsTimer = { t: 0 };
+  function refreshExamsSoon() { clearTimeout(examsTimer.t); examsTimer.t = setTimeout(() => { if (S.view === 'exams') go('exams'); }, 150); }
+  const dateOf = e => e.date || '';
+  function examLabel(e) { return (e.title || 'Untitled') + (e.version ? ' (' + e.version + ')' : ''); }
+  async function viewExams(v) {
+    const before = Sync.state.listAt;
+    if (cloudOk()) Sync.list(false).then(() => { if (Sync.state.listAt !== before) refreshExamsSoon(); }).catch(() => { });
+    const counts = {};
+    for (const e of S.exams) counts[e.id] = await DB.countBy('students', e.id);
+    const urls = await DB.getKV('gburls', {}) || {};
+    const sy = (await Promise.all(S.exams.map(async e => [e.id, await Sync.pushedInfo(e.id)]))).reduce((m, [k, x]) => { m[k] = x; return m; }, {});
+    if (S.view !== 'exams') return;
+    v.innerHTML = '';
+    const nGraded = S.exams.filter(e => counts[e.id]).length;
     v.appendChild(el('div', { class: 'row between' },
       el('h2', {}, 'Exams'),
-      el('div', { class: 'row' },
+      el('div', { class: 'row wrap' },
         el('button', { class: 'btn primary', id: 'btnNewExam', onclick: async () => { S.exam = newExam(); S.exam.layout = Layout.compute(S.exam); await saveExam(false); await selectExam(S.exam.id); go('setup'); } }, 'New exam'),
+        el('button', { class: 'btn', id: 'btnFullBook', title: 'One workbook: all exams side by side by student ID, plus one sheet per exam', disabled: !nGraded, onclick: () => downloadFullGradebook() }, 'Download full gradebook (Excel)'),
         el('label', { class: 'btn' }, 'Import backup', el('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: e => importBackup(e.target.files[0]) })))));
-    if (!S.exams.length) v.appendChild(el('div', { class: 'card' }, el('p', {}, 'No exams yet. Use "New exam" to start, or import a backup file.')));
+    const dl = Sync.state.list, ok = cloudOk();
+    v.appendChild(el('p', { class: 'small muted examtools', id: 'driveNote' },
+      !ok ? 'Exams are saved on this device. Set up the Google server in Settings and they are also saved to your Google Drive automatically.'
+        : Sync.state.listError ? 'Exams save to this device and to your Google Drive automatically. Could not read the Drive list now: ' + Sync.state.listError
+          : 'Exams save to this device and to your Google Drive automatically (Exam Tool > Exams).' + (dl ? ` ${dl.length} exam(s) in Drive.` : '')));
+    if (!S.exams.length && !(dl && dl.length)) v.appendChild(el('div', { class: 'card' }, el('p', {}, 'No exams yet. Use "New exam" to start, or import a backup file.')));
     S.exams.forEach(e => {
       const nMC = (e.mc || []).length, nSA = (e.sa || []).length;
-      v.appendChild(el('div', { class: 'card examcard' + (S.exam && S.exam.id === e.id ? ' current' : '') },
+      const d = Sync.entry(e.id), info = sy[e.id], newer = !!d && Sync.driveNewer(e.id, e, info);
+      const gb = urls[e.id] || (d && Sync.state.gradebook) || '';
+      v.appendChild(el('div', { class: 'card examcard' + (S.exam && S.exam.id === e.id ? ' current' : ''), 'data-exam': e.id },
         el('div', {},
-          el('div', { class: 'title' }, e.title || 'Untitled'),
+          el('div', { class: 'title' }, e.title || 'Untitled', d ? el('span', { class: 'badge drive' }, 'In Drive') : null, newer ? el('span', { class: 'badge newer' }, 'Newer in Drive') : null),
           el('div', { class: 'muted' }, [e.school, e.course, e.date, e.version ? 'Version ' + e.version : ''].filter(Boolean).join(' | ')),
-          el('div', { class: 'muted small' }, `${nMC} multiple choice, ${nSA} written, ${e.layout ? e.layout.pageCount : '?'} pages`)),
+          el('div', { class: 'muted small' }, `${nMC} multiple choice, ${nSA} written, ${e.layout ? e.layout.pageCount : '?'} pages` + (counts[e.id] ? `, ${counts[e.id]} student(s)` : '')),
+          d && info ? el('div', { class: 'muted small' }, 'Saved to Google Drive ' + new Date(info.at).toLocaleString()) : null),
         el('div', { class: 'row wrap' },
           el('button', { class: 'btn primary', onclick: async () => { await selectExam(e.id); go('setup'); } }, 'Open'),
+          newer ? el('button', { class: 'btn btnUpdateDrive', onclick: () => openFromDrive(e.id, true) }, 'Update from Drive') : null,
+          el('button', { class: 'btn btnBookXlsx', disabled: !counts[e.id], title: counts[e.id] ? 'Graded students so far (drafts included)' : 'No students scanned yet', onclick: () => examGradebookDownload(e, 'xlsx') }, 'Gradebook (Excel)'),
+          el('button', { class: 'btn btnBookCsv', disabled: !counts[e.id], title: counts[e.id] ? 'Graded students so far (drafts included)' : 'No students scanned yet', onclick: () => examGradebookDownload(e, 'csv') }, 'Gradebook (CSV)'),
+          gb ? el('a', { class: 'btn btnSheets', href: gb, target: '_blank', rel: 'noopener' }, 'Open in Google Sheets') : null,
           el('button', { class: 'btn', onclick: () => duplicateExam(e) }, 'Duplicate'),
           el('button', { class: 'btn danger', onclick: () => deleteExam(e) }, 'Delete'))));
     });
+    // exams that are in Google Drive but not on this device
+    (dl || []).filter(d => !S.exams.some(e => e.id === d.id)).forEach(d => {
+      v.appendChild(el('div', { class: 'card examcard driveonly', 'data-exam': d.id },
+        el('div', {},
+          el('div', { class: 'title' }, d.title || 'Untitled', el('span', { class: 'badge drive' }, 'In Drive')),
+          el('div', { class: 'muted' }, [d.course, d.date, d.version ? 'Version ' + d.version : ''].filter(Boolean).join(' | ')),
+          el('div', { class: 'muted small' }, 'Saved to Google Drive ' + new Date(d.updated || Date.now()).toLocaleString() + (d.size ? ` (${d.size < 1048576 ? Math.max(1, Math.round(d.size / 1024)) + ' KB' : (d.size / 1048576).toFixed(1) + ' MB'})` : '') + '. Not on this device yet; scan images stay on the device that scanned them.')),
+        el('div', { class: 'row wrap' },
+          el('button', { class: 'btn primary btnOpenDrive', onclick: () => openFromDrive(d.id, false) }, 'Open'),
+          Sync.state.gradebook ? el('a', { class: 'btn btnSheets', href: Sync.state.gradebook, target: '_blank', rel: 'noopener' }, 'Open in Google Sheets') : null)));
+    });
+  }
+  // copy (or merge) a saved exam from Google Drive onto this device
+  async function openFromDrive(id, update) {
+    toast(update ? 'Updating from Google Drive...' : 'Opening from Google Drive...');
+    try {
+      const r = await Sync.pull(id);
+      S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
+      await selectExam(id, false); buildNav();
+      toast(update ? `Updated from Google Drive: ${r.added} student(s) added, ${r.updated} updated, ${r.kept + r.localOnly} kept from this device.` : 'Opened from Google Drive. Scan images are not stored in Drive; marks, scores and the exam are here.', 'good');
+      go(update ? 'exams' : 'setup');
+    } catch (err) { toast('Could not open from Google Drive: ' + err.message, 'bad'); }
+  }
+
+  // ---------------- gradebooks for any exam (not only the open one) ----------------
+  async function gradedOf(exam) {
+    const students = await DB.byExam('students', exam.id);
+    const scans = await DB.scanMetas(exam.id);
+    const lay = exam.layout || Layout.compute(exam), roster = exam.roster || [];
+    return students.map(stu => ({ stu, g: Grade.compute(exam, lay, stu, scans, roster) })).sort((a, b) => Grade.sortKey(a.g).localeCompare(Grade.sortKey(b.g)));
+  }
+  const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const gbName = exam => U.safeName((exam.title || 'Exam') + ' - gradebook');
+  function gradebookOf(exam, graded) { return { header: Grade.header(exam), rows: graded.map(x => Grade.row(exam, x.g)) }; }
+  async function examXlsx(exam, graded) {
+    const { header, rows } = gradebookOf(exam, graded);
+    const stats = itemStats(graded, exam);
+    return Export.book([
+      { name: exam.title || 'Grades', header, rows, scale: h => h === 'Percent' },
+      { name: 'Item analysis', header: stats[0], rows: stats.slice(1), scale: h => h === '% correct' }]);
+  }
+  async function examGradebookDownload(exam, kind) {
+    const graded = await gradedOf(exam);
+    if (!graded.length) { toast('No students have been scanned for this exam yet', 'bad'); return; }
+    if (kind === 'csv') { const { header, rows } = gradebookOf(exam, graded); U.download(new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }), gbName(exam) + '.csv'); }
+    else U.download(new Blob([await examXlsx(exam, graded)], { type: XLSX_TYPE }), gbName(exam) + '.xlsx');
+    toast(`Gradebook of ${graded.length} student(s) downloaded (drafts included)`, 'good');
+  }
+  // all exams side by side: sheet 1 "All exams" (one row per student matched by Student ID), then one sheet per exam
+  async function fullGradebookSheets() {
+    const exams = [...S.exams].sort((a, b) => dateOf(a).localeCompare(dateOf(b)) || (a.created || 0) - (b.created || 0));
+    const parts = [];
+    for (const e of exams) { const graded = await gradedOf(e); if (graded.length) parts.push({ exam: e, graded, label: examLabel(e) }); }
+    if (!parts.length) return null;
+    const people = new Map();
+    parts.forEach((p, i) => p.graded.forEach(x => {
+      const id = String(x.g.id || '').trim(), nm = String(x.g.name || '').trim();
+      const key = id || (nm ? 'name:' + nm.toLowerCase() : 'stu:' + x.stu.id);
+      if (!people.has(key)) people.set(key, { id, name: nm, v: {} });
+      const pr = people.get(key); if (!pr.name && nm) pr.name = nm; if (!pr.id && id) pr.id = id;
+      pr.v[i] = { pct: x.g.pct, pts: x.g.total };
+    }));
+    const header = ['Student ID', 'Name', 'Average %'];
+    parts.forEach(p => header.push(p.label + ' %', p.label + ' pts'));
+    const rows = [...people.values()].sort((a, b) => (a.name || '~').toLowerCase().localeCompare((b.name || '~').toLowerCase()) || a.id.localeCompare(b.id)).map(pr => {
+      const row = [pr.id, pr.name, ''], pcts = [];
+      parts.forEach((p, i) => { const c = pr.v[i]; row.push(c ? c.pct : '', c ? c.pts : ''); if (c) pcts.push(c.pct); });
+      row[2] = pcts.length ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length * 10) / 10 : '';
+      return row;
+    });
+    const sheets = [{ name: 'All exams', header, rows, scale: h => h === 'Average %' || / %$/.test(h),
+      footer: [['Colour scale on the percent columns (Excel conditional formatting): green = high, yellow = 50, red = low. Average % is the mean of the exams a student has.']] }];
+    parts.forEach(p => { const { header: hh, rows: rr } = gradebookOf(p.exam, p.graded); sheets.push({ name: p.label, header: hh, rows: rr, scale: h => h === 'Percent' }); });
+    return sheets;
+  }
+  async function downloadFullGradebook() {
+    const sheets = await fullGradebookSheets();
+    if (!sheets) { toast('No students have been scanned in any exam yet', 'bad'); return; }
+    U.download(new Blob([await Export.book(sheets)], { type: XLSX_TYPE }), 'Exam Tool - full gradebook.xlsx');
+    toast(`Full gradebook downloaded: ${sheets.length - 1} exam(s)`, 'good');
+  }
+  async function rememberGradebook(examId, r) {
+    if (!r || !r.url) return;
+    const m = (await DB.getKV('gburls', {})) || {};
+    m[examId] = r.url + (r.gid !== undefined ? '#gid=' + r.gid : '');
+    await DB.setKV('gburls', m);
   }
   async function duplicateExam(e) {
     const c = JSON.parse(JSON.stringify(e));
@@ -154,11 +289,11 @@
     S.exam = c; await saveExam(); S.exam = null; await selectExam(c.id); buildNav(); go('exams');
   }
   async function deleteExam(e) {
-    if (!confirm(`Delete the exam "${e.title}" with all of its scans and grades? This cannot be undone. Export a backup first if needed.`)) return;
+    if (!confirm(`Delete the exam "${e.title}" with all of its scans and grades from this device? This cannot be undone here. Export a backup first if needed. A copy saved in Google Drive (without scan images) stays there.`)) return;
     await DB.deleteExam(e.id);
     S.exams = S.exams.filter(x => x.id !== e.id);
     if (S.exam && S.exam.id === e.id) { S.exam = null; S.scans = []; S.students = []; }
-    buildNav(); go('exams'); toast('Exam deleted');
+    buildNav(); Sync.render(); go('exams'); toast('Exam deleted');
   }
 
   // ---------------- Setup ----------------
@@ -184,7 +319,7 @@
     const e = S.exam;
     const changed = S.scans.length && e.printedSig && e.printedSig !== geomSig(e.layout);
     if (!embedded) v.appendChild(el('div', { class: 'row between' }, el('h2', {}, 'Exam setup'),
-      el('div', { class: 'row' }, el('button', { class: 'btn small', id: 'btnClassSiteSetup', onclick: () => downloadClassSite() }, 'Download for class site'), el('span', { id: 'saveState', class: 'muted small' }, 'Changes save automatically'))));
+      el('div', { class: 'row' }, el('button', { class: 'btn small', id: 'btnClassSiteSetup', onclick: () => downloadClassSite() }, 'Download for class site'), el('span', { id: 'saveState', class: 'muted small' }, 'Saves to this device and to Google Drive automatically'))));
     if (changed) v.appendChild(el('div', { class: 'card warn' }, 'The layout changed after this exam was printed and scanned. Bubbles may have moved. Reprint, or use "Re-read all scans" on the Scan screen only if the printed papers match the new layout.'));
     const meta = el('div', { class: 'card grid2' },
       field('School / institution', inp(e, 'school', { id: 'f_school' })),
@@ -2113,13 +2248,14 @@
         el('button', { class: 'btn primary', id: 'btnApproveAll', onclick: () => approveStudents(S.students.filter(s => s.status !== 'approved')) }, 'Approve all'),
         el('span', { id: 'approveProgress', class: 'small muted' }, GEN.progress || '')),
       el('div', { id: 'approveSummary' })));
-    const ex = el('div', { class: 'card' }, el('h3', {}, 'Export now (any status)'),
+    const ex = el('div', { class: 'card' }, el('h3', {}, 'Export now (graded drafts and approved students)'),
+      el('p', { class: 'small muted' }, 'These buttons work before approval: they use every student graded so far, and the Status and Approval columns say which are still drafts. The gradebook buttons need no Google setup. Save to Google Drive uploads each student\'s marked PDF and the gradebook (including the All exams tab).'),
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn', id: 'btnCombined', onclick: () => exportCombined(sortedGraded()) }, 'Combined class PDF'),
         el('button', { class: 'btn', id: 'btnAllPdfs', onclick: () => exportAll(sortedGraded()) }, 'All student PDFs (one file each)'),
-        el('button', { class: 'btn', id: 'btnCsv', onclick: () => exportCSV(sortedGraded()) }, 'CSV gradebook'),
-        el('button', { class: 'btn', id: 'btnXlsx', onclick: () => exportXLSX(sortedGraded()) }, 'Excel gradebook'),
-        el('button', { class: 'btn', id: 'btnCloud', onclick: () => cloudSave(sortedGraded()) }, 'Save to Google Drive')),
+        el('button', { class: 'btn', id: 'btnCsv', onclick: () => exportCSV(sortedGraded()) }, 'Gradebook (CSV), drafts included'),
+        el('button', { class: 'btn', id: 'btnXlsx', onclick: () => exportXLSX(sortedGraded()) }, 'Gradebook (Excel), drafts included'),
+        el('button', { class: 'btn', id: 'btnCloud', onclick: () => cloudSave(sortedGraded()) }, 'Save to Google Drive, drafts included')),
       el('div', { id: 'exportProgress', class: 'small muted' }));
     v.appendChild(ex);
     v.appendChild(el('div', { id: 'previewBox' }));
@@ -2221,6 +2357,7 @@
     if (!ok.length) { if (!busy.length) toast('Everyone is already approved.'); return; }
     const now = Date.now();
     for (const s of ok) { s.status = 'approved'; s.approvedAt = now; delete s.held; await saveStudent(s); }
+    Sync.pushNow(S.exam.id, { force: true });   // approval is saved to Google Drive at once (in the background)
     toast(`${ok.length} student(s) ${auto ? 'auto-' : ''}approved. Generating PDFs and gradebooks...`, 'good');
     renderDash();
     return generateOutputs();
@@ -2283,7 +2420,7 @@
       out.classPdf = { name: U.safeName(`${e.title} - class`) + '.pdf', blob: doc.output('blob'), pages: classPages };
       const { header, rows } = gradebook(graded);
       out.csv = { name: U.safeName(e.title + ' - gradebook') + '.csv', blob: new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }) };
-      out.xlsx = { name: U.safeName(e.title + ' - gradebook') + '.xlsx', blob: new Blob([Export.xlsx(header, rows, e.title || 'Grades', itemStats(graded))], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }) };
+      out.xlsx = { name: U.safeName(e.title + ' - gradebook') + '.xlsx', blob: new Blob([await examXlsx(e, graded)], { type: XLSX_TYPE }) };
     } else { delete out.classPdf; delete out.csv; delete out.xlsx; }
     out.at = Date.now(); out.count = graded.length; out.fresh = fresh.length;
     out.cloud = null;
@@ -2303,6 +2440,7 @@
         setGen('Saving the gradebook to Google Sheets...');
         const { header, rows } = gradebook(graded);
         const rg = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'saveGrades', exam, header, rows });
+        await rememberGradebook(e.id, rg);
         out.cloud = { ok: true, pdfs: n + 1, rows: rows.length, sheet: rg.url || '', folder: rc.folder || '' };
       } catch (err) { out.cloud = { ok: false, error: err.message }; }
     }
@@ -2420,28 +2558,23 @@
     U.download(doc.output('blob'), U.safeName(`${S.exam.title} - class`) + '.pdf');
     p.textContent = `Combined PDF: ${graded.length} students, ${graded.length * L().pageCount} pages.`;
   }
-  function gradebook(graded) {
-    const header = Grade.header(S.exam);
-    const rows = graded.map(x => Grade.row(S.exam, x.g));
-    return { header, rows };
-  }
+  function gradebook(graded) { return gradebookOf(S.exam, graded); }
   function exportCSV(graded) {
     const { header, rows } = gradebook(graded);
     U.download(new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }), U.safeName(S.exam.title + ' - gradebook') + '.csv');
   }
-  function itemStats(graded) {
+  function itemStats(graded, exam) {
+    exam = exam || S.exam;
     const rows = [['Question', 'Key', 'Points', '% correct', ...Layout.LETTERS.map(l => 'Chose ' + l), 'Blank', 'Multiple', 'Review']];
-    S.exam.mc.forEach((q, i) => {
+    exam.mc.forEach((q, i) => {
       const cnt = { blank: 0, multiple: 0, review: 0 }; const ch = {}; let ok = 0;
       graded.forEach(x => { const r = x.g.mc[q.id]; if (r.state === 'correct') ok++; if (r.answer) ch[r.answer] = (ch[r.answer] || 0) + 1; if (cnt[r.state] !== undefined) cnt[r.state]++; });
       rows.push([i + 1, q.answer, +q.points || 0, graded.length ? Math.round(ok / graded.length * 1000) / 10 : 0, ...Layout.LETTERS.map(l => ch[l] || 0), cnt.blank, cnt.multiple, cnt.review]);
     });
     return rows;
   }
-  function exportXLSX(graded) {
-    const { header, rows } = gradebook(graded);
-    const buf = Export.xlsx(header, rows, S.exam.title || 'Grades', itemStats(graded));
-    U.download(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), U.safeName(S.exam.title + ' - gradebook') + '.xlsx');
+  async function exportXLSX(graded) {
+    U.download(new Blob([await examXlsx(S.exam, graded)], { type: XLSX_TYPE }), U.safeName(S.exam.title + ' - gradebook') + '.xlsx');
   }
   async function cloudSave(graded) {
     const st = S.settings, p = $('#exportProgress');
@@ -2457,7 +2590,8 @@
       const { header, rows } = gradebook(graded);
       p.textContent = 'Saving gradebook to Google Sheets...';
       const r = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'saveGrades', exam, header, rows });
-      p.textContent = `Saved ${graded.length} PDFs and ${rows.length} gradebook rows to Google Drive.` + (r.url ? ' Sheet: ' + r.url : '');
+      await rememberGradebook(S.exam.id, r);
+      p.textContent = `Saved ${graded.length} PDFs and ${rows.length} gradebook rows to Google Drive (the Gradebook sheet also has an "All exams" tab).` + (r.url ? ' Sheet: ' + r.url : '');
       toast('Saved to Google Drive', 'good');
     } catch (err) { p.textContent = 'Cloud save failed: ' + err.message; toast('Cloud save failed', 'bad'); }
   }
@@ -2494,6 +2628,7 @@
       el('p', { class: 'small muted' }, 'When on, a student is approved automatically as soon as everything is graded and nothing needs attention (no unclear bubbles, ID or page problems, low-confidence or illegible AI grades). Approval generates the PDFs and gradebooks and saves them to Google Drive if it is set up. Off by default.')));
     const est = await DB.estimate();
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Data and backup'),
+      el('p', { class: 'small muted', id: 'backupNote' }, 'Exams save to this device and to your Google Drive automatically. Scan images stay on this device (the Drive copy has the exam, scores, marks and comments); "Export backup (with scans)" keeps the images too.'),
       el('p', { class: 'small muted' }, est ? `Storage used: ${(est.usage / 1048576).toFixed(1)} MB of ${(est.quota / 1048576).toFixed(0)} MB available to this site.` : 'Storage estimate unavailable.'),
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn', id: 'btnBackup', onclick: () => exportBackup(true) }, 'Export backup (with scans)'),
@@ -2585,7 +2720,9 @@
       ['Scan students', 'Scan > Upload student scans (scanner PDFs or photos; one file per student or the whole class) or use the camera. Everything is graded automatically: bubbles are read and marked, and when AI grading is set up (Settings), every written answer is graded by AI in the background with red-pen marks, points and a comment. The progress bar under the menu shows the queue; it keeps going while you move around and resumes after a reload.'],
       ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by AI or by you. "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or illegible AI grades (illegible answers get 0 until you change them). Open any student or question to change points, comments or marks; your changes mark the item as teacher-graded. Use "Re-run AI on this question" if needed.'],
       ['Approve', 'Results > Approve all (or Approve per student). Approving generates each student\'s marked PDF, the combined class PDF and the Excel and CSV gradebooks, and saves them to Google Drive / Sheets when the server is set up; otherwise use Download all (ZIP). Editing an approved student sets it back to Draft; approve again to regenerate. Settings > Approval can auto-approve students with no flags.'],
-      ['Backup', 'Settings > Export backup regularly. Data lives only in this browser until you export or save to Drive.']
+      ['Saving', 'Exams save to this device and to your Google Drive automatically (folder Exam Tool > Exams, one file per exam), a few seconds after each change. The Save button in the top bar (or Ctrl+S) saves at once and the text next to it shows the time of the last save on this device and in Drive. Scan images stay on the device that scanned them; Drive holds the exam, scores, marks, comments and approval. An exam that is only in Drive shows "In Drive" on Exams: click Open to copy it to this device.'],
+      ['Grades and gradebook', 'Each exam on Exams has Gradebook (Excel) and Gradebook (CSV) for the students graded so far (drafts included), and Open in Google Sheets once saved. Download full gradebook (Excel) gives one workbook: sheet "All exams" with every student by Student ID and a percent and points column per exam plus the average, then one sheet per exam. Percent columns use Excel\'s green-yellow-red color scale. Save to Google Drive on Results also updates the Gradebook sheet in Drive, including its "All exams" tab.'],
+      ['Backup', 'Settings > Export backup (with scans) keeps a copy of everything, scan images included. Without it, scan images exist only on the device that scanned them; everything else is also in Google Drive.']
     ];
     v.appendChild(el('h2', {}, 'Help'));
     v.appendChild(el('div', { class: 'card' }, el('ol', { class: 'help' }, steps.map(([t, d]) => el('li', {}, el('strong', {}, t + ': '), d)))));

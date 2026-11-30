@@ -43,14 +43,46 @@ const DB = (() => {
   }
   function reqP(r) { return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
 
-  const put = (store, obj) => tx(store, 'readwrite', s => reqP(s.put(obj)));
+  // change notifications for the Google Drive sync: fn(store, examId) after every write to exams, students or scans
+  const listeners = [];
+  function onWrite(fn) { listeners.push(fn); }
+  function notify(store, objs) {
+    if (store !== 'exams' && store !== 'students' && store !== 'scans') return;
+    const ids = new Set(objs.map(o => (store === 'exams' ? o.id : o.examId)).filter(Boolean));
+    ids.forEach(id => listeners.forEach(fn => { try { fn(store, id); } catch (e) { /* a listener must never break saving */ } }));
+  }
+  const put = async (store, obj) => {
+    if (store === 'students') obj.updated = Date.now();   // per-student stamp: lets the Drive merge keep the newer record
+    const r = await tx(store, 'readwrite', s => reqP(s.put(obj)));
+    notify(store, [obj]);
+    return r;
+  };
   const get = (store, key) => tx(store, 'readonly', s => reqP(s.get(key)));
   const del = (store, key) => tx(store, 'readwrite', s => reqP(s.delete(key)));
   const all = (store) => tx(store, 'readonly', s => reqP(s.getAll()));
+  const countBy = (store, examId) => tx(store, 'readonly', s => reqP(s.index('examId').count(examId)));
   const byExam = (store, examId) => tx(store, 'readonly', s => reqP(s.index('examId').getAll(examId)));
 
-  async function putMany(store, arr) {
-    return tx(store, 'readwrite', s => Promise.all(arr.map(o => reqP(s.put(o)))));
+  // keep = true: write the records exactly as given (no student stamp, no change notification): used when a copy from Google Drive is merged in
+  async function putMany(store, arr, keep) {
+    if (store === 'students' && !keep) { const now = Date.now(); arr.forEach(o => { o.updated = now; }); }
+    const r = await tx(store, 'readwrite', s => Promise.all(arr.map(o => reqP(s.put(o)))));
+    if (!keep) notify(store, arr);
+    return r;
+  }
+  // scan records of one exam without the images (blob, thumbnail, name crop): for gradebooks and the Drive copy
+  async function scanMetas(examId) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const out = [], req = db.transaction('scans', 'readonly').objectStore('scans').index('examId').openCursor(IDBKeyRange.only(examId));
+      req.onsuccess = () => {
+        const c = req.result;
+        if (!c) return resolve(out);
+        const { blob, thumb, nameCrop, ...meta } = c.value;
+        out.push(meta); c.continue();
+      };
+      req.onerror = () => reject(req.error);
+    });
   }
   async function deleteExam(examId) {
     const scans = await byExam('scans', examId);
@@ -67,5 +99,5 @@ const DB = (() => {
     return null;
   }
 
-  return { open, put, get, del, all, byExam, putMany, deleteExam, getKV, setKV, estimate };
+  return { open, put, get, del, all, byExam, putMany, deleteExam, getKV, setKV, estimate, onWrite, scanMetas, countBy };
 })();
