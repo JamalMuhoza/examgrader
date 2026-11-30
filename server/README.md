@@ -1,28 +1,39 @@
-# Exam Grader - Google Drive / Sheets server
+# Exam Tool - Google Drive / Sheets server
 
-This optional Apps Script receives graded PDFs and gradebook rows from Exam Grader and stores them in your own Google Drive.
+This optional Apps Script receives graded PDFs and gradebook rows from Exam Tool and stores them in your own Google Drive.
 
 What it creates:
-- Folder `Exam Grader/<exam title> (<version>)` with one PDF per student (re-saving replaces the earlier file of the same name).
-- Spreadsheet `Exam Grader - Gradebook` (inside the `Exam Grader` folder) with one tab per exam. Rows are updated by Student ID.
+- Folder `Exam Tool/<exam title> (<version>)` with one PDF per student (re-saving replaces the earlier file of the same name).
+- Spreadsheet `Exam Tool - Gradebook` (inside the `Exam Tool` folder) with one tab per exam. Rows are updated by Student ID.
 
 ## Deploy
 
-1. Go to https://script.google.com and click **New project** (or, from a Google Sheet, **Extensions > Apps Script**). Name it "Exam Grader server".
+1. Go to https://script.google.com and click **New project** (or, from a Google Sheet, **Extensions > Apps Script**). Name it "Exam Tool server".
 2. Replace the contents of `Code.gs` with the file `server/Code.gs` from this folder. Save.
 3. **Project Settings** (gear icon) > **Script properties** > **Add script property**:
-   - `TOKEN`: a long random secret (the same text goes into the app).
+   - `TOKEN`: a long random secret. Only needed until step 11 switches the server to sign-in.
    - `GEMINI_KEY`: only if you want written answers graded automatically by AI. Create a free key at https://aistudio.google.com (Get API key) and paste it here. Never put this key in the web app.
    Click **Save script properties**.
 4. Click **Deploy > New deployment**. Click the gear next to "Select type" and choose **Web app**.
-5. Description: "Exam Grader". **Execute as: Me**. **Who has access: Anyone**. Click **Deploy**.
+5. Description: "Exam Tool". **Execute as: Me**. **Who has access: Anyone**. Click **Deploy**.
 6. Click **Authorize access** and allow access for your account (Drive, Sheets, and "Connect to an external service", which the AI grading uses to reach Google's Gemini API).
 7. Copy the **Web app URL** (ends in `/exec`).
-8. In Exam Grader open **Settings > Google Drive / Sheets**, paste the URL and the same token, then click **Test connection**.
+8. Open Exam Tool. On the sign-in screen enter your class email and password and paste the Web app URL (asked once). The server answers that it is not switched to sign-in yet; click **Continue with the shared token**, open **Settings > Google Drive / Sheets**, paste the same token and click **Test connection**.
 9. On the **Results** screen use **Save to Google Drive**.
 10. Optional AI grading: **Settings > AI grading of written answers (Google Gemini)** > tick the box > **Test connection and load models**. Leave the model on Automatic unless you want a specific one.
 
 After editing `Code.gs` later, use **Deploy > Manage deployments > Edit (pencil) > Version: New version > Deploy** so the same URL serves the new code. If a new version needs a new permission (for example the AI grading after upgrading), run any function once from the editor or re-open the deployment to approve it.
+
+## Switch the server to sign-in (one user, no token)
+
+11. After step 8, the sign-in you tried is remembered by the server (script property `PENDING_OWNER`, the admin email the class server returned). In the Apps Script editor choose the function **setOwner** in the toolbar and click **Run**. It writes `OWNER_EMAILS` (that one email, nobody types it) and from then on every request needs your class email and password; the shared token stops working. Sign in again in Exam Tool.
+12. The server checks each sign-in with the class server (`CLASS_LOGIN_URL`, set in the code to the Introduction to Organic and Biochemistry class server; override with a script property of the same name), accepts only an admin whose email is in `OWNER_EMAILS`, and remembers a good sign-in for 6 hours. Passwords are never sent or stored: the app sends only `h` = SHA-256 of "email:password", the same value the class pages use.
+13. To go back to the shared token (recovery), run **clearOwner** in the editor.
+
+## Answer keys: AI proposal (aiKey)
+
+- The server action `aiKey` takes `{ model, prompt, maxPoints, typedKey, images: [up to 6 student answer-box crops] }` and returns `{ answer, rubric: [{ item, points }], confidence, note }`; the rubric points are made to add up to the maximum. It is used by **Auto key** in the Scan and Setup screens and counts against the same daily AI limit. The teacher always confirms or edits the proposal before anything is graded.
+- Drive names: the folder and gradebook called "Exam Grader" are renamed to "Exam Tool" and "Exam Tool - Gradebook" the first time a PDF or gradebook is saved; nothing is copied or lost.
 
 ## AI grading (optional)
 

@@ -1,43 +1,56 @@
 /**
- * Exam Grader - Google Apps Script web app for saving graded PDFs to Drive and grades to Sheets.
+ * Exam Tool - Google Apps Script web app for saving graded PDFs to Drive and grades to Sheets.
  *
- * Requests: HTTP POST, body = JSON text (sent as text/plain to avoid a CORS preflight):
- *   { token, action: 'ping' }
- *   { token, action: 'savePdf',    exam: {id,title,...}, filename, b64 }
- *   { token, action: 'saveGrades', exam: {id,title,...}, header: [...], rows: [[...], ...] }
- *   { token, action: 'aiModels' }
- *   { token, action: 'aiGrade', model, prompt, maxPoints, answerKey, rubric, presetComments: [...],
+ * Sign-in: every request carries { email, h } where h = SHA-256 of "email:password" (the same value the class sites keep).
+ * { action: 'login', email, h } checks it against the class server (server to server) and answers { ok, user: { email, name } }.
+ * Only an admin account whose email is in the script property OWNER_EMAILS is accepted. While OWNER_EMAILS is not set,
+ * the old shared TOKEN is accepted instead ({ token, action: ... }) so nothing breaks before setup (see setOwner below).
+ *
+ * Requests: HTTP POST, body = JSON text (sent as text/plain to avoid a CORS preflight); every request also carries { email, h } or { token }:
+ *   { action: 'ping' }
+ *   { action: 'savePdf',    exam: {id,title,...}, filename, b64 }
+ *   { action: 'saveGrades', exam: {id,title,...}, header: [...], rows: [[...], ...] }
+ *   { action: 'aiModels' }
+ *   { action: 'aiKey', model, prompt, maxPoints, typedKey, images: [jpegB64, ... up to 6 student answer boxes] }
+ *     -> { ok, result: { answer, rubric: [{ item, points }], confidence: 'high'|'medium'|'low', note } }
+ *   { action: 'aiGrade', model, prompt, maxPoints, answerKey, rubric, presetComments: [...],
  *     examples: [{ imageB64, points, comment }], imageB64, keyImageB64 }
  *   keyImageB64 (optional): the teacher's answer-key copy of the same answer box (model answer + rubric written in it).
- *   { token, action: 'aiExtract', model, text, images: [jpegB64, ...] (optional, max 8), figures: [{ id, where }] (optional), part, parts }
+ *   { action: 'aiExtract', model, text, images: [jpegB64, ...] (optional, max 8), figures: [{ id, where }] (optional), part, parts }
  *   Reads exam questions from a teacher's document text and/or page images and returns them verbatim:
  *   { ok, result: { title, mc: [{ number, stem, choices: [..], correct: index|null, points, stemFigures: [id], choiceFigures: [{ choice, figure }] }], sa: [{ number, prompt, points, key, rubric, lines }] } }
  * Responses: JSON { ok: true, ... } or { ok: false, error }.
  *
  * Script properties (Project Settings > Script properties):
- *   TOKEN      = <your shared secret>            (required)
+ *   OWNER_EMAILS = <the one admin email>         (written by setOwner(); never typed)
+ *   CLASS_LOGIN_URL = <class server /exec URL>   (optional; defaults to the Introduction to Organic and Biochemistry class server)
+ *   TOKEN      = <your shared secret>            (only needed before OWNER_EMAILS is set)
  *   GEMINI_KEY = <Google AI Studio API key>      (only for the optional AI grading suggestions)
  * The Gemini key stays on the server; the web app never sees it.
  */
 
-var ROOT_FOLDER = 'Exam Grader';
-var BOOK_NAME = 'Exam Grader - Gradebook';
+var ROOT_FOLDER = 'Exam Tool';
+var BOOK_NAME = 'Exam Tool - Gradebook';
+var OLD_ROOT_FOLDER = 'Exam Grader';        // earlier names: renamed in place so existing PDFs and the gradebook stay together
+var OLD_BOOK_NAME = 'Exam Grader - Gradebook';
+var CLASS_LOGIN_URL = 'https://script.google.com/macros/s/AKfycbwDXT7WhWJizNnd-s_oCLefpYPnvI1e_GrrsAm7c4cE3iHUCexUN6aIi6L_zwRJmZmN0w/exec';
 
 function doPost(e) {
   try {
     var req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    var token = PropertiesService.getScriptProperties().getProperty('TOKEN');
-    if (!token) return out_({ ok: false, error: 'Script property TOKEN is not set' });
-    if (req.token !== token) return out_({ ok: false, error: 'Invalid token' });
+    if (req.action === 'login') return out_(login_(req));
+    var auth = auth_(req);
+    if (!auth.ok) return out_(auth);
     // AI actions only call Google's API: no Drive/Sheets writes, so they do not take the lock
     if (req.action === 'aiModels') return out_(aiModels_());
     if (req.action === 'aiGrade') return out_(aiGrade_(req));
     if (req.action === 'aiExtract') return out_(aiExtract_(req));
+    if (req.action === 'aiKey') return out_(aiKey_(req));
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
       switch (req.action) {
-        case 'ping': return out_({ ok: true, message: 'Exam Grader server ready', user: Session.getEffectiveUser().getEmail() });
+        case 'ping': return out_({ ok: true, message: 'Exam Tool server ready', user: Session.getEffectiveUser().getEmail(), signedInAs: auth.email || '', mode: auth.legacy ? 'token' : 'sign-in' });
         case 'savePdf': return out_(savePdf_(req));
         case 'saveGrades': return out_(saveGrades_(req));
         default: return out_({ ok: false, error: 'Unknown action: ' + req.action });
@@ -48,8 +61,90 @@ function doPost(e) {
   }
 }
 
+// ======================= sign-in (one user: the instructor, same email and password as the class sites) =======================
+
+function sha_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s, Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + ((b + 256) % 256).toString(16)).slice(-2); }).join('');
+}
+function prop_(k) { return PropertiesService.getScriptProperties().getProperty(k) || ''; }
+function owners_() { return prop_('OWNER_EMAILS').split(',').map(function (x) { return x.trim().toLowerCase(); }).filter(String); }
+function authFail_(msg) { return { ok: false, auth: true, error: msg }; }
+
+// the class server's own login action, called server to server with the same email and h the class pages send
+function classLogin_(email, h) {
+  var res = UrlFetchApp.fetch(prop_('CLASS_LOGIN_URL') || CLASS_LOGIN_URL, {
+    method: 'post', contentType: 'text/plain;charset=utf-8', payload: JSON.stringify({ action: 'login', email: email, h: h }),
+    muteHttpExceptions: true, followRedirects: true
+  });
+  if (res.getResponseCode() !== 200) return { ok: false, unreachable: true };
+  var j = parseJson_(res.getContentText());
+  return j && j.ok && j.user ? { ok: true, user: j.user } : { ok: false };
+}
+
+// full check of email + h: owner list, cache (6 hours, keyed by sha(email:h)), attempt limit, class server. ownerCheck=false only for the first login before setOwner().
+function verify_(email, h, ownerCheck) {
+  email = String(email || '').trim().toLowerCase();
+  h = String(h || '').trim().toLowerCase();
+  if (!email || !/^[0-9a-f]{64}$/.test(h)) return authFail_('Sign in with your email and password.');
+  if (ownerCheck && owners_().indexOf(email) < 0) return authFail_('This account is not allowed to use Exam Tool.');
+  var cache = CacheService.getScriptCache(), ck = 'eg_' + sha_(email + ':' + h);
+  var hit = cache.get(ck);
+  if (hit && ownerCheck) { var c = parseJson_(hit); return { ok: true, email: email, name: c.n || '' }; }
+  var fk = 'egfail_' + sha_(email).slice(0, 24), fails = Number(cache.get(fk) || 0);
+  if (fails >= 12) return authFail_('Too many sign-in attempts. Wait 10 minutes and try again.');
+  var r = classLogin_(email, h);
+  if (r.unreachable) return { ok: false, error: 'Could not reach the class server to check the sign-in. Try again in a minute.' };
+  if (!r.ok || String(r.user.email || '').trim().toLowerCase() !== email) { cache.put(fk, String(fails + 1), 600); return authFail_('Email and password do not match the class list.'); }
+  if (r.user.role !== 'admin') return authFail_('This account is not an instructor account.');
+  if (ownerCheck) cache.put(ck, JSON.stringify({ n: r.user.name || '' }), 21600);
+  return { ok: true, email: email, name: String(r.user.name || '') };
+}
+
+function login_(req) {
+  var email = String(req.email || '').trim().toLowerCase();
+  if (!owners_().length) {
+    // not locked to an owner yet: the first valid instructor sign-in is remembered so that setOwner() can store it
+    var v0 = verify_(email, req.h, false);
+    if (!v0.ok) return v0;
+    // the first verified instructor (class admin) becomes the one and only owner
+    PropertiesService.getScriptProperties().setProperty('OWNER_EMAILS', v0.email);
+    return { ok: true, user: { email: v0.email, name: v0.name } };
+  }
+  var v = verify_(email, req.h, true);
+  if (!v.ok) return v;
+  return { ok: true, user: { email: v.email, name: v.name } };
+}
+
+function auth_(req) {
+  if (!owners_().length) {
+    // before setup: the old shared token
+    var token = prop_('TOKEN');
+    if (!token) return { ok: false, error: 'Script property TOKEN is not set' };
+    if (req.token !== token) return { ok: false, auth: true, error: 'Invalid token' };
+    return { ok: true, legacy: true };
+  }
+  return verify_(req.email, req.h, true);
+}
+
+// Run once in the Apps Script editor after signing in to Exam Tool one time: stores the admin email that the class server
+// returned for that sign-in as the one and only user (nothing is typed). Replaces any earlier owner.
+function setOwner() {
+  var p = PropertiesService.getScriptProperties(), pend = p.getProperty('PENDING_OWNER');
+  if (!pend) throw new Error('Open Exam Tool and sign in once with your class email and password, then run setOwner() again.');
+  p.setProperty('OWNER_EMAILS', pend);
+  p.deleteProperty('PENDING_OWNER');
+  Logger.log('Exam Tool is now limited to ' + pend + '. The shared TOKEN no longer works.');
+}
+// Back to the shared-token mode (for recovery only).
+function clearOwner() {
+  var p = PropertiesService.getScriptProperties();
+  p.deleteProperty('OWNER_EMAILS'); p.deleteProperty('PENDING_OWNER');
+  Logger.log('Exam Tool accepts the shared TOKEN again.');
+}
+
 function doGet() {
-  return out_({ ok: true, message: 'Exam Grader server. Use POST.' });
+  return out_({ ok: true, message: 'Exam Tool server. Use POST.' });
 }
 
 function out_(obj) {
@@ -59,6 +154,10 @@ function out_(obj) {
 function folder_(parent, name) {
   var it = parent ? parent.getFoldersByName(name) : DriveApp.getFoldersByName(name);
   if (it.hasNext()) return it.next();
+  if (!parent && name === ROOT_FOLDER) {   // earlier name: rename in place
+    var old = DriveApp.getFoldersByName(OLD_ROOT_FOLDER);
+    if (old.hasNext()) { var f = old.next(); f.setName(ROOT_FOLDER); return f; }
+  }
   return parent ? parent.createFolder(name) : DriveApp.createFolder(name);
 }
 
@@ -83,7 +182,13 @@ function savePdf_(req) {
 function book_() {
   var props = PropertiesService.getScriptProperties();
   var id = props.getProperty('BOOK_ID');
-  if (id) { try { return SpreadsheetApp.openById(id); } catch (e) { /* recreate */ } }
+  if (id) {
+    try {
+      var ex = SpreadsheetApp.openById(id);
+      if (ex.getName() === OLD_BOOK_NAME) ex.rename(BOOK_NAME);
+      return ex;
+    } catch (e) { /* recreate */ }
+  }
   var ss = SpreadsheetApp.create(BOOK_NAME);
   var root = folder_(null, ROOT_FOLDER);
   DriveApp.getFileById(ss.getId()).moveTo(root);
@@ -228,6 +333,84 @@ function aiGrade_(req) {
   return { ok: true, result: normalizeAi_(obj, max), usage: data.usageMetadata || null, model: model };
 }
 
+// ======================= AI proposal of an answer key from the students' written work =======================
+
+var KEY_RULES = [
+  'You help a teacher build the answer key for a written (short-answer) exam question from the students\' own handwritten answers. The teacher will read, edit and confirm your proposal before anything is graded.',
+  'You receive the question, the maximum points, an optional typed answer from the teacher, and several images of different students\' answer boxes (the strongest answers are sent first).',
+  'Propose the CORRECT model answer using your subject knowledge, the question text and what the best answers have in common. Do not copy mistakes, and do not simply repeat the most common answer when it is wrong. When the teacher typed an answer, keep it and only complete what is missing.',
+  'answer: the model answer in plain text, complete but short (at most about 80 words). Use chemistry and biochemistry notation as plain text: H2O, Ca2+, 10^-5, ->, <=>.',
+  'rubric: 2 to 6 elements a grader can check, each with a short item text and its points. The points must add up to exactly the maximum points, in steps of 0.5.',
+  'confidence: "high" only when the question and the answers agree on one clear correct answer; "medium" when the answer is right in substance but details (units, numbers, wording) are uncertain or the handwriting was hard to read; "low" when the students disagree, the question is ambiguous, or you could not read the answers.',
+  'note: one short sentence for the teacher about what you based the answer on or what to check (for example "3 of 4 readable answers use the Henderson-Hasselbalch equation").'
+].join('\n');
+
+var KEY_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    answer: { type: 'STRING' },
+    rubric: { type: 'ARRAY', items: { type: 'OBJECT', properties: { item: { type: 'STRING' }, points: { type: 'NUMBER' } }, required: ['item', 'points'] } },
+    confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
+    note: { type: 'STRING' }
+  },
+  required: ['answer', 'rubric', 'confidence', 'note']
+};
+
+function aiKey_(req) {
+  var key = geminiKey_();
+  var model = String(req.model || '').replace(/^models\//, '');
+  if (!/^[\w.\-]+$/.test(model)) return { ok: false, error: 'No valid model name given' };
+  var images = (req.images || []).map(String).filter(function (s) { return s; }).slice(0, 6);
+  if (!images.length) return { ok: false, error: 'images (student answer boxes) are required' };
+  var max = Math.max(0, Number(req.maxPoints) || 0);
+  var gemma = /gemma/i.test(model);
+  var parts = [];
+  if (gemma) parts.push({ text: KEY_RULES + '\n\nReply with ONLY one JSON object, no other text: {"answer": string, "rubric": [{"item": string, "points": number}], "confidence": "high"|"medium"|"low", "note": string}' });
+  parts.push({ text: [
+    'PROPOSE A MODEL ANSWER AND RUBRIC FOR THIS QUESTION.',
+    'QUESTION: ' + String(req.prompt || '(not given)'),
+    'MAXIMUM POINTS: ' + max,
+    'TEACHER TYPED ANSWER: ' + (String(req.typedKey || '').trim() || '(none)'),
+    'NUMBER OF STUDENT ANSWER IMAGES: ' + images.length
+  ].join('\n') });
+  images.forEach(function (b64, i) {
+    parts.push({ text: 'STUDENT ANSWER ' + (i + 1) + ' of ' + images.length + ' (a different student each time):' });
+    parts.push({ inline_data: { mime_type: 'image/jpeg', data: b64 } });
+  });
+  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0 } };
+  if (!gemma) {
+    body.systemInstruction = { parts: [{ text: KEY_RULES }] };
+    body.generationConfig.responseMimeType = 'application/json';
+    body.generationConfig.responseSchema = KEY_SCHEMA;
+  }
+  var res = UrlFetchApp.fetch(GEMINI_BASE + 'models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true
+  });
+  var code = res.getResponseCode(), data = parseJson_(res.getContentText());
+  if (code !== 200) return apiError_(code, data, res);
+  if (data.promptFeedback && data.promptFeedback.blockReason) return { ok: false, error: 'Gemini blocked the request: ' + data.promptFeedback.blockReason };
+  var cand = (data.candidates || [])[0];
+  var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+  if (!text) return { ok: false, error: 'Gemini returned no answer' + (cand && cand.finishReason ? ' (finish reason ' + cand.finishReason + ')' : '') };
+  var obj = extractJson_(text);
+  if (!obj) return { ok: false, error: 'Could not read JSON from the model reply: ' + text.slice(0, 160) };
+  return { ok: true, result: normalizeKey_(obj, max), usage: data.usageMetadata || null, model: model };
+}
+
+function normalizeKey_(o, max) {
+  var items = (Array.isArray(o.rubric) ? o.rubric : []).slice(0, 8).map(function (r) {
+    return { item: String((r && r.item) || '').trim().slice(0, 200), points: half_(r && r.points, max || 100) };
+  }).filter(function (r) { return r.item; });
+  // the points of the elements must add up to the maximum: put the difference on the last element
+  if (items.length && max) {
+    var sum = items.reduce(function (a, r) { return a + r.points; }, 0), last = items[items.length - 1];
+    if (sum !== max) last.points = Math.max(0, Math.round((last.points + max - sum) * 2) / 2);
+  }
+  var conf = ['high', 'medium', 'low'].indexOf(o.confidence) >= 0 ? o.confidence : 'low';
+  var answer = String(o.answer || '').trim().slice(0, 1200);
+  return { answer: answer, rubric: items, confidence: answer ? conf : 'low', note: String(o.note || '').trim().slice(0, 240) };
+}
+
 // ======================= AI reading of a teacher's exam document =======================
 
 var EXTRACT_RULES = [
@@ -238,9 +421,10 @@ var EXTRACT_RULES = [
   'mc: multiple-choice questions in document order. stem = the question text without its number. choices = the answer choices in order, WITHOUT their letter labels (no "A.", "b)"). Keep all choices, even if there are more than 5. Every labelled choice is its own element: never merge two choices into one, never split one choice into two, never drop a choice. Choices printed side by side or in two columns are still listed in letter order (A, B, C, D).',
   'number = the question number exactly as printed, even when the document repeats or skips a number. Never renumber.',
   'Figures: the request lists the pictures and drawings found in the PDF by id (F1, F2, ...). For each question, stemFigures = the ids of figures that belong to the question text, and choiceFigures = [{choice: 0-based choice index, figure: id}] for choices that are (or contain) a picture. A choice that is only a picture has the text "" (empty). Use only the listed ids; never describe a figure in words instead.',
-  'correct = the 0-based index of the correct choice ONLY if the document marks it (an asterisk, "(correct)", bold or highlighted choice, an "Answer: C" line, or an answer key list). If the correct answer is not marked in the document, set correct to null. Never work out the answer yourself.',
+  'correct = the 0-based index of the correct choice ONLY if the document marks it (a circled letter or choice, an asterisk, "(correct)", a bold, coloured, highlighted or underlined choice, an "Answer: C" line, or an answer key list). If the correct answer is not marked in the document, set correct to null. Never work out the answer yourself.',
+  'A teacher\'s KEY copy has the answers written into it, often in another colour (blue, red) or by hand: text, letters on blanks and drawings after a written question are its key (model answer), never part of its prompt. Put them in key; prompt holds only what the student reads. A question with parts (a, b, c) and answer space under each part is ONE sa question whose prompt lists the parts. A matching list with blanks ("____ Phospholipid head") is ONE sa question: prompt = the list with empty blanks, key = each item with its letter.',
   'points = the points printed for the question (for example "(2 pts)"), otherwise omit it. number = the question number as printed.',
-  'sa: written / short-answer / essay questions in document order. prompt = the question text without its number. points, key (model answer), rubric and lines (answer-box height) only when the document gives them; otherwise omit them.',
+  'sa: written / short-answer / essay questions in document order. prompt = the question text WITHOUT its number (never start the prompt with "21." or "Q21"). points, key (model answer), rubric and lines (answer-box height) only when the document gives them; otherwise omit them.',
   'Ignore names/ID lines, page headers and footers, and general directions. title = the exam title if the document shows one.',
   'The document may arrive in several parts; this request holds one part. A question cut off at the start or end of a part: copy the part that is present.'
 ].join('\n');
