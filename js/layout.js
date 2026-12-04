@@ -204,10 +204,10 @@ const Layout = (() => {
     const PT = 25.4 / 72;   // mm per PDF point (pictures cut from the teacher's PDF)
     // ---- cover (exam) or a compact header strip on page 1 (homework, quiz) ----
     const nd = Math.max(1, Math.min(12, exam.idDigits | 0 || 7));
-    const compact = isCompact(exam);
+    const compact = isCompact(exam), head = compact || !!exam.noCover;   // exam.noCover (Dec 2026): exam starts on page 1 under a header strip, no cover page
     L.kind = kindOf(exam);
     let headEnd = null;
-    if (compact) {
+    if (head) {
       const cover = { page: 1, compact: true };
       cover.name = { x: CONTENT.left, y: 37.4, w: 110, h: 8 };       // writing area; the Name line is its bottom edge
       cover.score = { x: 146, y: 36.6, w: 50, h: 9.6 };
@@ -219,6 +219,10 @@ const Layout = (() => {
         cover.idBox = { x: CONTENT.left, y: 49.6, w: 22 + ND * CW, h: 9.4 };
         cover.id = { r: BUB_R, cols: [], flat: true, none: true };
         cover.end = 62.4;
+        L.cover = cover; L.pages.push({ no: 1, kind: 'head' }); headEnd = cover.end + 3.4;
+      } else if (exam.noId) {
+        cover.name = { x: CONTENT.left, y: 44.4, w: 110, h: 8 }; cover.score = { x: 146, y: 43.6, w: 50, h: 9.6 };
+        cover.id = { r: BUB_R, cols: [], flat: true, none: true }; cover.end = 56.4; cover.school = true;
         L.cover = cover; L.pages.push({ no: 1, kind: 'head' }); headEnd = cover.end + 3.4;
       } else {
       // flat student ID: one horizontal row of bubbles 0-9 per digit, rows stacked in up to two blocks side by side
@@ -272,7 +276,7 @@ const Layout = (() => {
       L.extra.push({ id: fp.id, page, kind: 'extra', img: { x: CONTENT.left + (CONTENT.right - CONTENT.left - f.w) / 2, y: CONTENT.top, w: f.w, h: f.h } });
       y = CONTENT.bottom + 1;
     });
-    if (compact) y = headEnd; else frontPages();
+    if (head) y = headEnd; else frontPages();
 
     // ---- MC pages ----
     const mcs = exam.mc || [];
@@ -468,12 +472,13 @@ const Layout = (() => {
       if (pImgs.length) { let iy = top + lines.length * P_LH + 0.4; item.prompt.imgs = pImgs.map(f => { const r = { x: sx, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; }); }
       L.sa.push(item);
     };
-    if (compact) {
+    if (compact || exam.noCover) {
       // up to five per page; a question with a picture or a long text takes more of the page; leftover room is shared by the boxes
-      const PL = lh(10.5), MINBOX = 24, GAP = 3, wTxt = CONTENT.right - stemX, uni = exam.uniText === true && !!UNI;
+      const NC = !!exam.noCover, PX = NC ? 22 : stemX, PL = lh(10.5), MINBOX = 24, GAP = 3, wTxt = (NC ? 201 : CONTENT.right) - PX, uni = exam.uniText === true && !!UNI;
       const measure = (q, qi, picH, minB) => {
         if (q.kind === 'page' && q.img) return { q, qi, page: true };
-        const lines = q.prompt && q.prompt.trim() && !q.img ? wrap(doc, q.prompt, wTxt, P_PT, 'normal', uni) : (q.img ? [] : ['']);
+        const greedy = t => { setF(doc, 'normal', uni); doc.setFontSize(P_PT); const out = []; for (const para of (uni ? t : U.pdfText(t)).split('\n')) { let ln = ''; for (const w of para.split(/\s+/).filter(Boolean)) { const c = ln ? ln + ' ' + w : w; if (ln && doc.getTextWidth(c) > wTxt) { out.push(ln); ln = w; } else ln = c; } out.push(ln); } return out; };
+        const lines = q.prompt && q.prompt.trim() && !q.img ? (NC && !hasMarkup(q.prompt) ? greedy(q.prompt) : wrap(doc, q.prompt, wTxt, P_PT, 'normal', uni)) : (q.img ? [] : ['']);
         const pImgs = [q.img, ...(q.imgs || [])].filter(Boolean).map(im => fitBox(im, wTxt, picH));
         const promptH = (lines.length ? lines.length * PL : 0) + pImgs.reduce((a, f) => a + f.h + 1.2, 0) + 1.6;
         // boxes with printed rows need room for about 7 mm per writing line
@@ -502,6 +507,7 @@ const Layout = (() => {
         pick.forEach(m => { m.grp = meas.length; }); const gid = meas.length; meas.push(...pick.map(m => Object.assign(m, { gid }))); run = rest;
       };
       sas.forEach((q, qi) => {
+        if (q.newPage && run.length) while (run.length) flush();   // the teacher's page breaks (Dec 2026)
         if (q.kind === 'page' && q.img) { while (run.length) flush(); meas.push({ q, qi, page: true }); return; }
         run.push([q, qi]); if (run.length === 5) flush();
       });
@@ -535,13 +541,15 @@ const Layout = (() => {
         g.items.forEach(m => {
         const { q, qi, lines, pImgs, promptH } = m;
         const extra = spare * Math.max(1, Math.min(3, +q.size || 2)) / wsum, boxH = m.minBox + extra, SLOTH = m.need + extra;
-        const box = { x: stemX, y: top + promptH, w: CONTENT.right - stemX, h: boxH };
+        const bx0 = exam.noCover ? 14 : stemX, bx1 = exam.noCover ? 201 : CONTENT.right;
+        const box = { x: bx0, y: top + promptH, w: bx1 - bx0, h: boxH };
         const item = { qid: q.id, num: mcs.length + qi + 1, label: 'SA' + (qi + 1), page, max: +q.max || 0, top, uni,
-          prompt: { x: stemX, y: top, lines }, box, inner: true,
+          prompt: { x: PX, y: top, lines }, box, inner: true,
           scoreBox: { x: box.x + box.w - 17, y: box.y + 1.4, w: 15.6, h: 10 },
           comment: { x: box.x + 2, y: box.y + box.h - 9, w: box.w - 21, h: 8 },
-          region: { x: 11.5, y: top - 1.5, w: 196 - 11.5 + 2, h: SLOTH - 0.5 } };
-        if (pImgs.length) { let iy = top + lines.length * PL + 0.4; item.prompt.imgs = pImgs.map(f => { const r = { x: stemX, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; }); }
+          region: exam.noCover ? { x: 12, y: top - 1.5, w: 191, h: SLOTH - 0.5 } : { x: 11.5, y: top - 1.5, w: 196 - 11.5 + 2, h: SLOTH - 0.5 } };
+        if (NC) item.numX = 20.5;
+        if (pImgs.length) { let iy = top + lines.length * PL + 0.4; item.prompt.imgs = pImgs.map(f => { const r = { x: PX, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; }); }
         top += SLOTH;
         // rows printed in the box: the item the student answers about, then writing lines
         const F = (q.fill || []).filter(r => r && typeof r.t === 'string');
@@ -727,8 +735,8 @@ const Layout = (() => {
           doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor(90);
           doc.setDrawColor(130); doc.setLineWidth(0.22);
           doc.rect(s.scoreBox.x, s.scoreBox.y, s.scoreBox.w, s.scoreBox.h, 'S');
-          doc.setFontSize(6.5); doc.text('pts', s.scoreBox.x + 1.2, s.scoreBox.y + 2.6);
-          doc.setFontSize(7.5); doc.text('max ' + U.fmt(s.max), s.scoreBox.x + s.scoreBox.w / 2, s.scoreBox.y + s.scoreBox.h + 3.2, { align: 'center' });
+          doc.setFontSize(6.5); if (!exam.noPts) doc.text('pts', s.scoreBox.x + 1.2, s.scoreBox.y + 2.6);
+          doc.setFontSize(7.5); if (!exam.noPts) doc.text('max ' + U.fmt(s.max), s.scoreBox.x + s.scoreBox.w / 2, s.scoreBox.y + s.scoreBox.h + 3.2, { align: 'center' });
           if (key && q.key) { doc.setTextColor(0, 85, 58); doc.setFontSize(9); textLines(doc, wrap(doc, 'Key: ' + q.key, 150, 9, 'normal', needsUni(q.key)), s.comment.x, s.comment.y + 4, 9, 'normal', lh(9), 60, needsUni(q.key)); }
           return;
         }
@@ -743,6 +751,9 @@ const Layout = (() => {
         if (s.inner) {
           // points box inside the answer box (top right): "pts" and "/ max"
           // Nov 25 2026: no points box printed for students; the teacher's marked copy writes the points in this corner
+          if (exam.noCover) { doc.setDrawColor(60); doc.setLineWidth(0.3); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
+            doc.setFont('helvetica', 'normal'); doc.setTextColor(90); doc.setFontSize(6.5); doc.text('pts', sb.x + 1.2, sb.y + 2.6);
+            doc.setFontSize(8.5); doc.setTextColor(40); doc.text('/ ' + U.fmt(s.max), sb.x + sb.w - 1.2, sb.y + sb.h - 1.4, { align: 'right' }); }   // exams (Dec 2026): a points box for grading
           (s.fill || []).forEach(r => {
             if (r.t) { doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.setTextColor(30); (r.tl || [r.t]).forEach((t, k) => textLines(doc, [t], r.x, r.y + k * (r.pitch || lh(9.5)), 9.5, 'bold', lh(9.5), 30, s.uni)); }
             doc.setDrawColor(175); doc.setLineWidth(0.2);
@@ -772,9 +783,9 @@ const Layout = (() => {
         doc.setDrawColor(130); doc.setLineWidth(0.22);
         doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
         doc.setFontSize(6.5);
-        doc.text('pts', sb.x + 1.2, sb.y + 2.6);
+        if (!exam.noPts) doc.text('pts', sb.x + 1.2, sb.y + 2.6);
         doc.setFontSize(7.5);
-        doc.text('max ' + U.fmt(s.max), sb.x + sb.w / 2, sb.y + sb.h + 3.2, { align: 'center' });
+        if (!exam.noPts) doc.text('max ' + U.fmt(s.max), sb.x + sb.w / 2, sb.y + sb.h + 3.2, { align: 'center' });
         let ky = s.box.y + 5;
         if (key && q.key) {
           doc.setTextColor(0, 85, 58); doc.setFontSize(9.5);
@@ -877,6 +888,13 @@ const Layout = (() => {
     const metaW = meta ? doc.getTextWidth(U.pdfText(meta)) + 6 : 0;
     doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
     const title = U.pdfText(exam.title || (L.kind === 'quiz' ? 'Quiz' : 'Homework')) + (key ? '  (ANSWER KEY)' : '');
+    if (C.school) {   // exam without a cover: school, course and teacher on top, then the title
+      doc.text(U.pdfText(exam.school || ''), CONTENT.left, 33.4);
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(10.5); doc.setTextColor(40);
+      doc.text(U.pdfText([exam.course, exam.teacher].filter(Boolean).join('   |   ')), CONTENT.left, 39.2);
+      doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.setTextColor(15);
+      doc.text(U.pdfText(title), CONTENT.right, 39.2, { align: 'right' });
+    } else
     doc.text(doc.splitTextToSize(title, CONTENT.right - CONTENT.left - metaW)[0] || '', CONTENT.left, 33.4);
     if (meta) { doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(50); doc.text(U.pdfText(meta), CONTENT.right, 33.4, { align: 'right' }); }
     // name line
@@ -902,6 +920,7 @@ const Layout = (() => {
       doc.setDrawColor(190); doc.setLineWidth(0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end);
       return;
     }
+    if (C.id && C.id.none) { doc.setDrawColor(190); doc.setLineWidth(0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end); return; }
     // student ID: one row of bubbles per digit
     const B = C.idBox;
     doc.setTextColor(30); doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5);

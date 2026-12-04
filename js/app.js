@@ -400,7 +400,8 @@
               field('Answer key note (key PDF only)', inp(q, 'key', { class: 'sa-key' }))),
             el('div', { class: 'grid2' },
               field('Typed model answer (optional)', inp(q, 'modelAnswer', { multiline: true, rows: 3, class: 'sa-model', placeholder: 'What a full-credit answer contains' }), 'Optional: supplements the model answer written in this box on the uploaded key'),
-              field('Typed rubric (optional)', inp(q, 'rubric', { multiline: true, rows: 3, class: 'sa-rubric', placeholder: '2 pts correct product; 1 pt balanced; 1 pt units' }), 'Optional: points per element, one per line or separated by ;'))),
+              field('Typed rubric (optional)', inp(q, 'rubric', { multiline: true, rows: 3, class: 'sa-rubric', placeholder: '2 pts correct product; 1 pt balanced; 1 pt units' }), 'Optional: points per element, one per line or separated by ;')),
+            field('What was taught in class for this question (optional)', inp(q, 'context', { multiline: true, rows: 3, class: 'sa-context', placeholder: 'The list, steps, terms or drawing the class used' }), 'The AI grades against this, so answers in the class\'s own terms get full credit')),
           el('div', { class: 'qtools' },
             el('button', { class: 'btn small', title: 'Move up', onclick: () => { if (i) { [e.sa[i - 1], e.sa[i]] = [e.sa[i], e.sa[i - 1]]; saveSoon(); renderSA(); } } }, 'Up'),
             el('button', { class: 'btn small danger', onclick: () => { if (confirm('Remove this question?')) { e.sa.splice(i, 1); saveSoon(); renderSA(); } } }, 'Remove'))));
@@ -408,6 +409,12 @@
     };
     renderSA();
 
+    // class context for the AI grader
+    const cx = el('textarea', { id: 'classContext', rows: 6, placeholder: 'What this exam covers, as taught in class: chapters, key terms, lists, steps' });
+    cx.value = e.classContext || '';
+    cx.onchange = () => { e.classContext = cx.value; saveSoon(); };
+    v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Class context for AI grading (optional)'),
+      el('p', { class: 'small muted' }, 'Sent with every written answer so the AI grades by what was taught in class.'), cx));
     // roster
     const ro = el('textarea', { id: 'rosterText', rows: 5, placeholder: 'ID,Name\n1234567,Jane Doe' });
     ro.value = (e.roster || []).map(r => `${r.id},${r.name}`).join('\n');
@@ -973,18 +980,21 @@
       const P = Grade.pagesOf(stu, S.scans);
       if (g.missing.length) warnings.push(`Student ${idx + 1} (${g.id || 'no ID'}): missing page ${g.missing.join(', ')}.`);
       if (P.dups.length) warnings.push(`Student ${idx + 1} (${g.id || 'no ID'}): duplicate page ${P.dups.map(d => d.page).join(', ')}.`);
-      if (!g.idOk) warnings.push(`Student ${idx + 1}: ID needs checking (${g.id || 'unread'}).`);
+      if (!g.idOk) warnings.push(noIdExam() ? `Student ${idx + 1}: name needs checking.` : `Student ${idx + 1}: ID needs checking (${g.id || 'unread'}).`);
       if (g.id && rosterOf().length && !g.inRoster) warnings.push(`Student ${idx + 1}: ID ${g.id} not in roster.`);
       const cover = P.pages[1];
       const idIn = el('input', { class: 'idfix narrow', value: g.id, title: 'Student ID (edit to correct)' });
       idIn.onchange = async () => { stu.idOverride = idIn.value.trim(); markDraft(stu); await saveStudent(stu); renderGroups(); };
+      const nameIn = el('input', { class: 'namefix', value: g.name || '', placeholder: 'Name', title: 'Student name (edit to correct)' });
+      nameIn.onchange = async () => { stu.nameOverride = nameIn.value.trim(); stu.nameChecked = true; const r = rosterOf().find(x => x.name === stu.nameOverride); if (r && noIdExam()) stu.idOverride = r.id; markDraft(stu); await saveStudent(stu); renderGroups(); };
       const card = el('div', { class: 'card stucard', 'data-stu': stu.id },
         el('div', { class: 'row between wrap' },
           el('div', { class: 'row wrap' },
             el('strong', {}, `Student ${idx + 1}`),
             cover && cover.nameCrop ? el('img', { class: 'namecrop', src: cover.nameCrop, alt: 'Handwritten name' }) : el('span', { class: 'muted small' }, 'no cover'),
             field('ID', idIn),
-            el('span', { class: 'muted' }, g.name || ''),
+            nameIn,
+            stu.nameAI && stu.nameAI.confidence !== 'high' && !stu.nameChecked ? el('span', { class: 'badge bad', title: 'Read by AI: ' + (stu.nameAI.name || '') }, 'name?') : null,
             g.idOk ? null : el('span', { class: 'badge bad' }, 'ID?')),
           el('div', { class: 'row' },
             el('button', { class: 'btn small', onclick: () => { S.session.studentId = stu.id; toast('Camera will add pages to student ' + (idx + 1)); } }, 'Scan into'),
@@ -1173,6 +1183,7 @@
   async function afterIngest(announce) {
     if (!S.exam) return;
     if (keyHoldOn()) { await keyIngestHook(announce); return; }   // a key waits for confirmation: nothing is graded yet
+    readNames().catch(err => console.warn('name reading', err));
     const n = enqueueMissing();
     const nStu = S.students.length;
     if (announce && nStu) {
@@ -1182,6 +1193,45 @@
       else toast(`${nStu} student(s) graded. Review on Results, then approve.`, 'good');
     }
     autoApproveSoon(S.students);
+  }
+
+  // exams without a student-ID grid: the AI reads the handwritten name on page 1 and matches it to the roster
+  function noIdExam() { const lay = L(); return !!(lay && lay.cover && lay.cover.id && lay.cover.id.none && !lay.cover.idCells); }
+  let namesRunning = false;
+  async function readNames() {
+    if (namesRunning || !S.exam || !aiOn()) return;
+    const st = S.settings, ai = st.ai, examId = S.exam.id;
+    namesRunning = true;
+    try {
+      if (!ai.models.length && !ai.model) {
+        const r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiModels' });
+        if (!r.ok) return;
+        ai.models = r.models; await saveSettings();
+      }
+      const model = AI.modelOf(ai);
+      if (!model) return;
+      const todo = S.students.filter(stu => !stu.nameOverride && !stu.nameAI && !gradeOf(stu).name);
+      const roster = rosterOf();
+      for (const stu of todo) {
+        if (!S.exam || S.exam.id !== examId) break;
+        const cover = Grade.pagesOf(stu, S.scans).pages[1];
+        if (!cover || !cover.nameCrop) continue;
+        await AI.pace(ai.rpm, () => false);
+        await AI.bump();
+        let r;
+        try { r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiName', model, imageB64: cover.nameCrop.split(',')[1], names: roster.map(x => x.name) }); }
+        catch (err) { r = { ok: false, error: err.message }; }
+        if (!r.ok) { if (r.rateLimited) await U.sleep(Math.min(60, +r.retryAfter || 20) * 1000); continue; }
+        const res = r.result || {};
+        stu.nameAI = res;
+        const hit = res.match ? roster.find(x => x.name === res.match) : null;
+        stu.nameOverride = hit ? hit.name : (res.name || '');
+        if (hit && noIdExam() && !stu.idOverride) stu.idOverride = hit.id;
+        if (!hit && roster.length) stu.nameAI.confidence = 'low';
+        await saveStudent(stu);
+        renderGroups();
+      }
+    } finally { namesRunning = false; }
   }
 
   async function commitBatch(batch, fileMode) {
@@ -1501,7 +1551,7 @@
         await AI.pace(st.ai.rpm, () => false);
         await AI.bump();
         let r;
-        try { r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiKey', model, prompt: q.prompt || '', maxPoints: +q.max || 0, typedKey: q.modelAnswer || q.key || '', images: crops.map(c => c.b64) }); }
+        try { r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiKey', model, prompt: q.prompt || '', maxPoints: +q.max || 0, typedKey: q.modelAnswer || q.key || '', context: ctxOf(q), images: crops.map(c => c.b64) }); }
         catch (err) { r = { ok: false, error: 'Network error: ' + err.message }; }
         if (!r.ok && r.rateLimited && !r.dailyQuota && attempt < 3) { const secs = Math.min(60, Math.max(2, +r.retryAfter || 10)); say(`Rate limited by Google, retrying in ${secs} s...`); await U.sleep(secs * 1000); AI.resetPace(); continue; }
         if (!r.ok) { row.status = 'error'; row.error = r.error || 'AI error'; break; }
@@ -2054,6 +2104,7 @@
     KEYDRAW.set(ck, out);
     return out;
   }
+  function ctxOf(q) { return [S.exam.classContext, q.context].map(x => String(x || '').trim()).filter(Boolean).join('\n\n'); }
   function presetsOf(q) { return Array.from(new Set([...(q.comments || []), ...(S.exam.comments || [])])); }
   function saPage(stu, q) { const lq = L().sa.find(s => s.qid === q.id); return { lq, scan: lq ? gradeOf(stu).pages[lq.page] : null }; }
   function isTeacher(g) { return !!g && g.pts !== null && g.pts !== undefined && g.pts !== '' && (g.source === 'teacher' || (!g.source && g.ai !== 'accepted')); }
@@ -2167,7 +2218,7 @@
         let r;
         try {
           r = await AI.post(st.cloudUrl, st.cloudToken, {
-            action: 'aiGrade', model, prompt: q.prompt || '', maxPoints: +q.max || 0, answerKey: q.modelAnswer || q.key || '', rubric: q.rubric || '',
+            action: 'aiGrade', model, prompt: q.prompt || '', maxPoints: +q.max || 0, answerKey: q.modelAnswer || q.key || '', rubric: q.rubric || '', context: ctxOf(q),
             presetComments: presetsOf(q), examples: [], imageB64: crop.b64, keyImageB64: keyImg ? keyImg.b64 : undefined
           });
         } catch (err) { r = { ok: false, error: 'Network error: ' + err.message }; }
@@ -2285,7 +2336,7 @@
     const items = [];
     graded.forEach(({ stu, g }) => {
       const n = studs.indexOf(stu) + 1, who = `Student ${n}${g.id ? ' (' + g.id + ')' : ''}${g.name ? ' ' + g.name : ''}`;
-      if (!g.idOk) items.push({ who, what: 'student ID needs checking', kind: 'id', open: () => go('review') });
+      if (!g.idOk) items.push({ who, what: noIdExam() ? 'student name needs checking' : 'student ID needs checking', kind: 'id', open: () => go('review') });
       if (g.missing.length) items.push({ who, what: `missing page ${g.missing.join(', ')}`, kind: 'page', open: () => go('scan') });
       if (g.dups) items.push({ who, what: `${g.dups} duplicate page(s)`, kind: 'page', open: () => go('scan') });
       e.mc.forEach((q, i) => { const r = g.mc[q.id]; if (r.state === 'review') items.push({ who, what: `Q${i + 1}: unclear bubble`, kind: 'mc', open: () => go('review') }); });

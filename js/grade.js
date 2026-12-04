@@ -25,6 +25,8 @@ const Grade = (() => {
     for (let p = 1; p <= L.pageCount; p++) if (!P.pages[p] && !Layout.ungradedPage(L, p)) out.missing.push(p);
     out.id = studentId(stu, P.pages);
     out.idOk = !!stu.idOverride || !!(P.pages[1] && P.pages[1].idRead && P.pages[1].idRead.ok);
+    const noIdGrid = !!(L.cover && L.cover.id && L.cover.id.none && !L.cover.idCells);   // exam without an ID grid: the name identifies the student
+    if (noIdGrid) out.idOk = !!(stu.idOverride || stu.nameOverride);
     const rmap = rosterMap(roster);
     out.name = stu.nameOverride || rmap[out.id] || '';
     out.inRoster = !!rmap[out.id];
@@ -76,7 +78,7 @@ const Grade = (() => {
     if (out.flags) st.push(out.flags + ' MC to review');
     if (out.ungraded) st.push(out.ungraded + ' SA ungraded');
     if (out.saFlags) st.push(out.saFlags + ' SA flagged');
-    if (!out.idOk) st.push('check ID');
+    if (!out.idOk) st.push(L.cover && L.cover.id && L.cover.id.none && !L.cover.idCells ? 'check name' : 'check ID');
     if (out.dups) st.push(out.dups + ' duplicate page(s)');
     out.complete = st.length === 0;
     // items that need the teacher's attention before approval
