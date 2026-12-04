@@ -54,6 +54,7 @@ function doPost(e) {
     if (req.action === 'aiGrade') return out_(aiGrade_(req));
     if (req.action === 'aiExtract') return out_(aiExtract_(req));
     if (req.action === 'aiKey') return out_(aiKey_(req));
+    if (req.action === 'aiName') return out_(aiName_(req));
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
@@ -429,7 +430,8 @@ var AI_RULES = [
   'comment: one short sentence in the teacher\'s voice addressed to the student (at most about 12 words). If one of the preset comments fits, use it exactly, word for word.',
   'confidence: "high" only when the handwriting is clear and the rubric applies unambiguously; otherwise "medium" or "low".',
   'marks: up to 6 pen marks the teacher could place on the answer image: "check" next to a correct step, "cross" next to an error, "circle" around an error, "underline" under a key phrase. x and y are fractions (0 to 1) of the answer image width and height: the centre for check, cross and circle, the left start point for underline. w and h are optional fractions (circle size, underline length). Put marks on or beside the writing they refer to, never outside the image.',
-  'The teacher-graded examples (if any) show how this teacher applies the rubric; match their strictness.'
+  'The teacher-graded examples (if any) show how this teacher applies the rubric; match their strictness.',
+  'CLASS CONTEXT (if given) is what the teacher taught in this course for this question: the terms, lists, steps, drawings and examples used in class. Treat it as the standard: accept answers that match it (also in the class\'s own wording or order), do not require details the class did not cover, and do not give credit for statements that contradict it.'
 ].join('\n');
 
 var AI_SCHEMA = {
@@ -461,7 +463,8 @@ function aiGrade_(req) {
     'MAXIMUM POINTS: ' + max,
     'ANSWER KEY / MODEL ANSWER: ' + (String(req.answerKey || '').trim() || (keyImg ? '(see the ANSWER KEY AND RUBRIC image)' : '(none given; use your subject knowledge)')),
     'RUBRIC: ' + (String(req.rubric || '').trim() || (keyImg ? '(see the ANSWER KEY AND RUBRIC image)' : '(none given; award points for correctness and completeness)')),
-    'PRESET COMMENTS: ' + (presets.length ? presets.map(function (c) { return '"' + c + '"'; }).join('; ') : '(none)')
+    'PRESET COMMENTS: ' + (presets.length ? presets.map(function (c) { return '"' + c + '"'; }).join('; ') : '(none)'),
+    'CLASS CONTEXT (what was taught in class): ' + (String(req.context || '').trim().slice(0, 8000) || '(none given)')
   ].join('\n');
   var parts = [];
   if (gemma) parts.push({ text: AI_RULES + '\n\nReply with ONLY one JSON object, no other text, with exactly these keys: ' +
@@ -538,6 +541,7 @@ function aiKey_(req) {
     'QUESTION: ' + String(req.prompt || '(not given)'),
     'MAXIMUM POINTS: ' + max,
     'TEACHER TYPED ANSWER: ' + (String(req.typedKey || '').trim() || '(none)'),
+    'CLASS CONTEXT (what was taught in class; the answer must follow it): ' + (String(req.context || '').trim().slice(0, 8000) || '(none given)'),
     'NUMBER OF STUDENT ANSWER IMAGES: ' + images.length
   ].join('\n') });
   images.forEach(function (b64, i) {
@@ -738,4 +742,38 @@ function apiError_(code, body, res) {
   }
   if (code === 400 && /API key not valid/i.test(msg)) return { ok: false, error: 'GEMINI_KEY is not a valid API key' };
   return { ok: false, status: code, error: 'Gemini error ' + code + ': ' + msg };
+}
+
+
+// ======================= AI reading of the handwritten name on page 1 =======================
+// { action: 'aiName', model, imageB64 (the name line), names: [roster names] } -> { ok, result: { name, match, confidence } }
+var NAME_SCHEMA = { type: 'OBJECT', properties: { name: { type: 'STRING' }, match: { type: 'STRING' }, confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] } }, required: ['name', 'match', 'confidence'] };
+function aiName_(req) {
+  var key = geminiKey_();
+  var model = String(req.model || '').replace(/^models\//, '');
+  if (!/^[\w.\-]+$/.test(model)) return { ok: false, error: 'No valid model name given' };
+  if (!req.imageB64) return { ok: false, error: 'imageB64 (the name line) is required' };
+  var names = (req.names || []).map(String).filter(function (n) { return n.trim(); }).slice(0, 300);
+  var gemma = /gemma/i.test(model);
+  var rules = 'Read the handwritten student name on this exam name line. name: the name exactly as written (empty if nothing is written). ' +
+    'match: if a CLASS ROSTER is given, the one roster entry (copied exactly) that is this student, allowing for nicknames, missing first or last name, initials and spelling slips; empty when no entry clearly fits. ' +
+    'confidence: "high" when the writing is clear and the match is certain, otherwise "medium" or "low".';
+  var parts = [];
+  if (gemma) parts.push({ text: rules + '\n\nReply with ONLY one JSON object: {"name": string, "match": string, "confidence": "high"|"medium"|"low"}' });
+  parts.push({ text: 'CLASS ROSTER: ' + (names.length ? names.join('; ') : '(none)') });
+  parts.push({ inline_data: { mime_type: 'image/jpeg', data: String(req.imageB64) } });
+  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0 } };
+  if (!gemma) { body.systemInstruction = { parts: [{ text: rules }] }; body.generationConfig.responseMimeType = 'application/json'; body.generationConfig.responseSchema = NAME_SCHEMA; }
+  var res = UrlFetchApp.fetch(GEMINI_BASE + 'models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true
+  });
+  var code = res.getResponseCode(), data = parseJson_(res.getContentText());
+  if (code !== 200) return apiError_(code, data, res);
+  var cand = (data.candidates || [])[0];
+  var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+  var obj = extractJson_(text);
+  if (!obj) return { ok: false, error: 'Could not read JSON from the model reply: ' + String(text).slice(0, 160) };
+  var match = String(obj.match || '');
+  if (match && names.indexOf(match) < 0) match = '';
+  return { ok: true, result: { name: String(obj.name || '').slice(0, 80), match: match, confidence: ['high', 'medium', 'low'].indexOf(obj.confidence) >= 0 ? obj.confidence : 'low' } };
 }
