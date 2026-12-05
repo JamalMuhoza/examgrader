@@ -1005,6 +1005,12 @@
       card.addEventListener('drop', async ev => { ev.preventDefault(); card.classList.remove('drop'); const id = ev.dataTransfer.getData('text/plain'); const sc = S.scans.find(s => s.id === id); if (sc) { markDraft(S.students.find(x => x.id === sc.studentId)); markDraft(stu); await DB.putMany('students', S.students); sc.studentId = stu.id; await DB.put('scans', sc); renderGroups(); afterIngest(); } });
       box.appendChild(card);
     });
+    const foreign = S.scans.filter(sc => sc.foreign && sc.page && sc.page <= lay.pageCount);
+    if (foreign.length) {
+      box.appendChild(el('div', { class: 'card warn' }, el('h3', {}, `${foreign.length} page(s) were printed from another copy of an exam`),
+        el('p', { class: 'small' }, 'If these papers are this exam printed from an earlier copy (same questions and layout), use them here.'),
+        el('button', { class: 'btn primary', id: 'btnAcceptForeign', onclick: () => acceptForeign(foreign).catch(err => toast('Error: ' + err.message, 'bad')) }, 'Use these pages for this exam')));
+    }
     if (unassigned.length) {
       box.appendChild(el('div', { class: 'card warn' }, el('h3', {}, `Unassigned pages (${unassigned.length})`),
         el('div', { class: 'pagestrip' }, unassigned.map(s => pageChip(s, null, studs)))));
@@ -1085,7 +1091,7 @@
     scan.hash = res.hash;
     scan.codeBits = res.code.bits.join('');
     if (!res.page) scan.warnings.push('Page code unreadable - set the page number');
-    else if (res.hash !== lay.hash) { scan.warnings.push('Page belongs to a different exam or version'); scan.foreign = true; }
+    else if (res.hash !== lay.hash && !(S.exam.acceptHashes || []).includes(res.hash)) { scan.warnings.push('Page belongs to a different exam or version'); scan.foreign = true; }
     else if (res.page > lay.pageCount) scan.warnings.push('Page number beyond this exam');
     if (res.quality.blur < S.settings.blurMin) scan.warnings.push('Image looks blurry');
     if (res.quality.pxPerMm < 2.6) scan.warnings.push('Low resolution capture');
@@ -1232,6 +1238,22 @@
         renderGroups();
       }
     } finally { namesRunning = false; }
+  }
+
+  async function acceptForeign(list) {
+    const e = S.exam; e.acceptHashes = Array.from(new Set([...(e.acceptHashes || []), ...list.map(sc => sc.hash)]));
+    await saveExam(false);
+    for (const sc of list) { sc.foreign = false; sc.warnings = (sc.warnings || []).filter(w => !/different exam/.test(w)); await reanalyze(sc); }
+    const ordered = list.filter(sc => !sc.studentId).sort((a, b) => (a.batchSeq - b.batchSeq) || (a.seq - b.seq));
+    const bySeq = new Map(); ordered.forEach(sc => { if (!bySeq.has(sc.batchSeq)) bySeq.set(sc.batchSeq, []); bySeq.get(sc.batchSeq).push(sc); });
+    for (const grp of bySeq.values()) {
+      const last = S.students.slice().sort((a, b) => b.key - a.key)[0];
+      const created = Grade.group(grp, S.students, last && last.id, e.id, nextKey());
+      for (const st of created) { S.students.push(st); await saveStudent(st); }
+    }
+    await DB.putMany('scans', list);
+    renderGroups(); toast(`${list.length} page(s) added to this exam`, 'good');
+    await afterIngest(true);
   }
 
   async function commitBatch(batch, fileMode) {
