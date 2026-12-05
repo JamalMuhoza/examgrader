@@ -139,5 +139,5 @@ const Auth = (() => {
     });
   }
 
-  return { session, signedIn, name, signOut, fields, ready, rejected, login, gate, sha, useToken };
+  return { session, signedIn, name, signOut, fields, ready, rejected, login, gate, sha, useToken, DEFAULT_SERVER };
 })();

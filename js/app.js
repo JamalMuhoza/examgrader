@@ -26,8 +26,22 @@
     const so = $('#btnSignOut');
     so.classList.remove('hidden'); so.title = 'Signed in as ' + Auth.name();
     so.onclick = () => { Auth.signOut(); location.reload(); };
+    // ready to grade in any browser (Dec 2026): the server address and AI grading are on without visiting Settings
+    let setChanged = false;
+    if (!S.settings.cloudUrl && Auth.DEFAULT_SERVER) { S.settings.cloudUrl = Auth.DEFAULT_SERVER; setChanged = true; }
+    if (!S.settings.aiDefaulted) { S.settings.ai.enabled = true; S.settings.aiDefaulted = true; setChanged = true; }
+    if (setChanged) await saveSettings();
     S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
     Sync.init({ exam: () => S.exam, cloudOk, settings: () => S.settings, changed: what => { if (S.view === 'exams' && (what === 'listed' || what === 'pushed')) refreshExamsSoon(); } });
+    // exams saved in Google Drive that this browser does not have yet are copied here automatically
+    if (cloudOk()) (async () => {
+      try {
+        const lst = await Sync.list(true) || [];
+        let got = 0;
+        for (const x of lst) { if (!x.title || !x.course || S.exams.some(e => e.id === x.id)) continue; try { await Sync.pull(x.id); got++; } catch (e) { console.warn('pull', x.id, e); } }
+        if (got) { S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0)); buildNav(); if (S.view === 'exams') go('exams'); }
+      } catch (e) { console.warn('auto pull', e); }
+    })();
     $('#btnSave').onclick = () => saveNow(true);
     document.addEventListener('keydown', ev => { if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && String(ev.key).toLowerCase() === 's') { ev.preventDefault(); saveNow(true); } });
     const last = await DB.getKV('currentExam', null);
