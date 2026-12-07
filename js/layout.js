@@ -343,6 +343,11 @@ const Layout = (() => {
       }
       cover.idBox.h = nd ? 19 + 10 * 6.2 + 1 : 0;
       if (!nd) { cover.id.none = true; cover.idBox.w = 0; }
+      if (S2 && nd) {   // style 2 (Dec 7 2026, teacher): no bubble grid, one box where the student writes the ID
+        cover.id = { r: BUB_R, cols: [], none: true };
+        cover.idBox = { x: CONTENT.left, y: idTop, w: 80, h: 12 };
+        cover.idWrite = { x: CONTENT.left, y: idTop, w: 80, h: 12 };
+      }
       cover.instr = { x: cover.idBox.x + cover.idBox.w + 8, y: idTop, w: CONTENT.right - (cover.idBox.x + cover.idBox.w + 8) };
       L.cover = cover;
       L.pages.push({ no: 1, kind: 'cover' });
@@ -568,9 +573,9 @@ const Layout = (() => {
       { const pc = partCells(q, box, false); if (pc) item.parts = pc; }
       L.sa.push(item);
     };
-    if (compact || exam.noCover) {
+    if (compact || exam.noCover || S2) {
       // up to five per page; a question with a picture or a long text takes more of the page; leftover room is shared by the boxes
-      const NC = !!exam.noCover, PX = NC ? 22 : stemX, PL = lh(10.5), MINBOX = 24, GAP = 3, wTxt = (NC ? 201 : CONTENT.right) - PX, uni = exam.uniText === true && !!UNI;
+      const NC = !!exam.noCover || S2, PX = NC ? 22 : stemX, PL = lh(10.5), MINBOX = 24, GAP = 3, wTxt = (NC ? 201 : CONTENT.right) - PX, uni = exam.uniText === true && !!UNI;
       const measure = (q, qi, picH, minB) => {
         if (q.kind === 'page' && q.img) return { q, qi, page: true };
         const greedy = t => { setF(doc, 'normal', uni); doc.setFontSize(P_PT); const out = []; for (const para of (uni ? t : U.pdfText(t)).split('\n')) { let ln = ''; for (const w of para.split(/\s+/).filter(Boolean)) { const c = ln ? ln + ' ' + w : w; if (ln && doc.getTextWidth(c) > wTxt) { out.push(ln); ln = w; } else ln = c; } out.push(ln); } return out; };
@@ -637,13 +642,13 @@ const Layout = (() => {
         g.items.forEach(m => {
         const { q, qi, lines, pImgs, promptH } = m;
         const extra = spare * Math.max(1, Math.min(3, +q.size || 2)) / wsum, boxH = m.minBox + extra, SLOTH = m.need + extra;
-        const bx0 = exam.noCover ? 14 : stemX, bx1 = exam.noCover ? 201 : CONTENT.right;
+        const bx0 = NC ? 14 : stemX, bx1 = NC ? 201 : CONTENT.right;
         const box = { x: bx0, y: top + promptH, w: bx1 - bx0, h: boxH };
         const item = { qid: q.id, num: mcs.length + qi + 1, label: 'SA' + (qi + 1), page, max: +q.max || 0, top, uni,
           prompt: { x: PX, y: top, lines }, box, inner: true,
           scoreBox: { x: box.x + box.w - 17, y: box.y + 1.4, w: 15.6, h: 10 },
           comment: { x: box.x + 2, y: box.y + box.h - 9, w: box.w - 21, h: 8 },
-          region: exam.noCover ? { x: 12, y: top - 1.5, w: 191, h: SLOTH - 0.5 } : { x: 11.5, y: top - 1.5, w: 196 - 11.5 + 2, h: SLOTH - 0.5 } };
+          region: NC ? { x: 12, y: top - 1.5, w: 191, h: SLOTH - 0.5 } : { x: 11.5, y: top - 1.5, w: 196 - 11.5 + 2, h: SLOTH - 0.5 } };
         if (NC) item.numX = 20.5;
         if (pImgs.length) { let iy = top + lines.length * PL + 0.4; item.prompt.imgs = pImgs.map(f => { const r = { x: PX, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; }); }
         top += SLOTH;
@@ -855,7 +860,7 @@ const Layout = (() => {
         if (s.inner) {
           // points box inside the answer box (top right): "pts" and "/ max"
           // Nov 25 2026: no points box printed for students; the teacher's marked copy writes the points in this corner
-          if (exam.noCover) { doc.setDrawColor(60); doc.setLineWidth(0.3); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
+          if (exam.noCover || L.style === 2) { doc.setDrawColor(60); doc.setLineWidth(0.3); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
             doc.setFont('helvetica', 'normal'); doc.setTextColor(90); doc.setFontSize(6.5); doc.text('pts', sb.x + 1.2, sb.y + 2.6);
             doc.setFontSize(8.5); doc.setTextColor(40); doc.text('/ ' + U.fmt(s.max), sb.x + sb.w - 1.2, sb.y + sb.h - 1.4, { align: 'right' }); }   // exams (Dec 2026): a points box for grading
           (s.fill || []).forEach(r => {
@@ -1013,6 +1018,12 @@ const Layout = (() => {
     doc.setLineWidth(0.35); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(60);
     doc.text('/ ' + U.fmt(total), sb.x + sb.w - 2, sb.y + sb.h - 2, { align: 'right' });
+    // style 2: student ID written in one box
+    if (C.idWrite) {
+      doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+      doc.text('Student ID', C.idWrite.x, C.idWrite.y - 1.6);
+      doc.setDrawColor(0); doc.setLineWidth(0.35); doc.rect(C.idWrite.x, C.idWrite.y, C.idWrite.w, C.idWrite.h, 'S');
+    }
     // student ID grid
     if (C.id.cols.length) {
       doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
@@ -1025,7 +1036,7 @@ const Layout = (() => {
       });
     }
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(40);
-    doc.text(C.id.cols.length ? 'Write your ID and fill one bubble per digit. Fill one bubble per answer.' : 'Fill one bubble per answer. Write written answers inside the boxes.', CONTENT.left, 252);
+    doc.text(C.id.cols.length ? 'Write your ID and fill one bubble per digit. Fill one bubble per answer.' : 'Fill one bubble per answer. Write answers inside the boxes.', CONTENT.left, 252);
   }
 
   // homework / quiz page 1: title, date, version; name and score; flat student ID grid
