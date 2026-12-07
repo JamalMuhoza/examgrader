@@ -451,6 +451,27 @@ const CV = (() => {
   // crop of one written-answer box from a rectified page (canvas/image of Layout.RW x Layout.RH): grayscale JPEG, base64 without the data: prefix
   function boxCrop(img, lq, maxW = 900) {
     const PX = Layout.PX, b = lq.box;
+    if (lq.parts && lq.parts.length) {
+      // answer parts: each labeled cell is cropped on its own and set out in the printed grid (white gaps between cells), so graders see the parts apart
+      const ps = lq.parts, cols = Math.max(...ps.map(c => c.c)) + 1, rows = Math.max(...ps.map(c => c.r)) + 1;
+      const GAP = 8, cw = Math.max(...ps.map(c => c.w)) * PX, chs = [];
+      for (let r = 0; r < rows; r++) chs.push(Math.max(...ps.filter(c => c.r === r).map(c => c.h)) * PX);
+      const tw = cols * cw + (cols - 1) * GAP, th = chs.reduce((a, v) => a + v, 0) + (rows - 1) * GAP;
+      const k = Math.min(1, maxW / tw);
+      const c = canvasOf(Math.max(1, Math.round(tw * k)), Math.max(1, Math.round(th * k)));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.filter = 'grayscale(1)';
+      const cells = [];
+      ps.forEach(p => {
+        let oy = 0; for (let r = 0; r < p.r; r++) oy += chs[r] + GAP;
+        const ox = p.c * (cw + GAP), sw = p.w * PX, sh = p.h * PX;
+        ctx.drawImage(img, p.x * PX, p.y * PX, sw, sh, ox * k, oy * k, sw * k, sh * k);
+        cells.push({ label: p.label, x: Math.round(ox * k), y: Math.round(oy * k), w: Math.round(sw * k), h: Math.round(sh * k) });
+      });
+      ctx.filter = 'none';
+      return { b64: c.toDataURL('image/jpeg', 0.82).split(',')[1], w: c.width, h: c.height, parts: cells };
+    }
     const sw = b.w * PX, sh = b.h * PX;
     const k = Math.min(1, maxW / sw);
     const c = canvasOf(Math.round(sw * k), Math.round(sh * k));

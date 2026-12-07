@@ -2,18 +2,22 @@
 'use strict';
 
 (() => {
-  const { $, $$, el, uid, toast, esc } = U;
+  const { $, $$, el, uid, esc } = U;
+  const toast = (m, kind) => U.toast(taText(m), kind);
   const S = { settings: null, exams: [], exam: null, scans: [], students: [], view: 'exams', imgCache: new Map(), cam: null, session: { studentId: null } };
   const DEFAULT_SETTINGS = {
     school: '', course: '', teacher: '', idDigits: 7,
-    omr: { ...CV.DEFAULT_TH }, blurMin: 12, cloudUrl: '', cloudToken: '', comments: ['Good work', 'Show your work', 'Check units', 'Incomplete answer', 'Sign error'],
-    autoApprove: false
+    omr: { ...CV.DEFAULT_TH }, blurMin: 12, cloudUrl: '', cloudToken: '', comments: ['Good work', 'Show your work', 'Check units', 'Sign error'],
+    autoApprove: false, autoTA: false, policy: { attemptPct: 10, setupPct: 80 }
   };
   const VIEWS = [
     ['exams', 'Exams'], ['template', 'Create'], ['print', 'Print'], ['scan', 'Scan'], ['review', 'Review'],
     ['grade', 'Grade'], ['results', 'Results'], ['settings', 'Settings']
   ];
 
+  // words from the server or other modules that reach the screen: TA #1, never the technology behind it
+  const taText = t => String(t == null ? '' : t).replace(/Google Gemini|Gemini/g, 'TA #1').replace(/\bAI\b/g, 'TA #1');
+  const OLD_PRESET = 'Incomplete answer';   // removed from the default preset comments (it said nothing about what was wrong)
   const SUBVIEWS = { make: 'template', import: 'template', setup: 'template', help: 'template' };   // screens reached from Exam template (its menu item stays lit)
 
   // ---------------- boot ----------------
@@ -22,6 +26,9 @@
     S.settings = Object.assign({}, DEFAULT_SETTINGS, await DB.getKV('settings', {}));
     S.settings.omr = Object.assign({}, CV.DEFAULT_TH, S.settings.omr || {});
     S.settings.ai = Object.assign({}, AI.DEFAULTS, S.settings.ai || {});
+    S.settings.policy = Object.assign({ attemptPct: 10, setupPct: 80 }, S.settings.policy || {});
+    if (S.settings.autoTA !== true) S.settings.autoTA = false;
+    if ((S.settings.comments || []).includes(OLD_PRESET)) S.settings.comments = S.settings.comments.filter(c => c !== OLD_PRESET);
     if (!Auth.signedIn()) await Auth.gate(S.settings, saveSettings);   // nothing but the sign-in screen until signed in
     const so = $('#btnSignOut');
     so.classList.remove('hidden'); so.title = 'Signed in as ' + Auth.name();
@@ -71,10 +78,16 @@
     S.exam = await DB.get('exams', id);
     if (!S.exam) return;
     if (!S.exam.layout) {   // a copy that came from Google Drive has no page layout yet: compute it, without counting it as a change
-      S.exam.layout = Layout.compute(S.exam); S.exam.layoutSig = geomSig(S.exam.layout);
+      await prep(S.exam); S.exam.layout = Layout.compute(S.exam); S.exam.layoutSig = geomSig(S.exam.layout);
       await Sync.quietly(() => DB.put('exams', S.exam));
       const k = S.exams.findIndex(x => x.id === S.exam.id); if (k >= 0) S.exams[k] = S.exam;
     }
+    if ((S.exam.comments || []).includes(OLD_PRESET) || (S.exam.sa || []).some(q => (q.comments || []).includes(OLD_PRESET))) {   // the unhelpful default comment is dropped from older exams too
+      S.exam.comments = (S.exam.comments || []).filter(c => c !== OLD_PRESET);
+      (S.exam.sa || []).forEach(q => { if (q.comments) q.comments = q.comments.filter(c => c !== OLD_PRESET); });
+      await Sync.quietly(() => DB.put('exams', S.exam));
+    }
+    await prep(S.exam);   // $...$ math of the open exam is rendered once, so PDFs print it
     S.scans = await DB.byExam('scans', id);
     S.students = await DB.byExam('students', id);
     S.session.studentId = null;
@@ -103,13 +116,44 @@
   }
 
   // ---------------- data helpers ----------------
+  // ---- pictures and math in questions ----
+  async function imgFromFile(f) {
+    const bm = await U.blobToImage(f);
+    const k = Math.min(1, 1000 / Math.max(bm.width, bm.height));
+    const c = CV.canvasOf(Math.max(1, Math.round(bm.width * k)), Math.max(1, Math.round(bm.height * k)));
+    const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(bm, 0, 0, c.width, c.height);
+    if (bm.close) bm.close();
+    const png = /png/i.test(f.type) && c.width * c.height < 600000;
+    return { src: c.toDataURL(png ? 'image/png' : 'image/jpeg', 0.85), wpt: Math.round(c.width * 0.75), hpt: Math.round(c.height * 0.75) };
+  }
+  function picBtn(label, onImg, cls) {
+    return el('label', { class: 'btn small picbtn ' + (cls || '') }, label,
+      el('input', { type: 'file', accept: 'image/*', class: 'hidden', onchange: async ev => {
+        const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
+        try { onImg(await imgFromFile(f)); } catch (err) { console.error(err); toast('Could not read the picture: ' + err.message, 'bad'); }
+      } }));
+  }
+  const hasMath = t => /\$[^$\n]+\$/.test(String(t || ''));
+  // text with ^{ } _{ } and $...$ math shown as it will print (math is drawn as a picture)
+  function mathRich(t) {
+    const out = document.createDocumentFragment();
+    String(t || '').split(/(\$[^$\n]+\$)/).forEach(part => {
+      const m = /^\$([^$\n]+)\$$/.exec(part);
+      if (!m) { if (part) out.appendChild(richText(part)); return; }
+      const im = el('img', { class: 'mathprev', alt: part, title: part });
+      out.appendChild(im);
+      Layout.mathPreview(m[1]).then(r => { if (r) { im.src = r.src; im.style.height = Math.max(10, Math.round(r.h)) + 'px'; } else im.replaceWith(document.createTextNode(part)); }).catch(() => im.replaceWith(document.createTextNode(part)));
+    });
+    return out;
+  }
+  const prep = e => Layout.prepareMath(e).catch(() => false);   // renders every $...$ of the exam before a layout is computed
   function geomSig(L) {
     return U.fnv(JSON.stringify([L.pageCount, L.hash, L.mc.map(q => [q.page, q.choices.map(c => [c.x.toFixed(2), c.y.toFixed(2)])]), L.sa.map(s => [s.page, s.box]), L.cover.id.cols.length]));
   }
   async function saveExam(relayout = true) {
     const e = S.exam;
     e.updated = Date.now();
-    if (relayout) e.layout = Layout.compute(e);
+    if (relayout) { await prep(e); e.layout = Layout.compute(e); }
     e.layoutSig = geomSig(e.layout);
     await DB.put('exams', e);
     const i = S.exams.findIndex(x => x.id === e.id);
@@ -147,13 +191,70 @@
     const st = S.settings;
     return {
       id: uid('ex_'), created: Date.now(), updated: Date.now(),
-      school: st.school, course: st.course, teacher: st.teacher, title: 'New Exam', date: new Date().toISOString().slice(0, 10), version: 'A', kind: 'exam',
+      school: st.school, course: st.course, teacher: st.teacher, title: 'New Exam', date: '', version: 'A', kind: 'exam', style: 2, mcColumns: 2, rules: '',
       idDigits: st.idDigits || 7, instructions: '', mc: [], sa: [], roster: [], comments: [...(st.comments || [])], uniText: true
     };
   }
+  // roster lines: ID,Name[,Email] in any order of the first two; the email is any item with an @; the order of the lines is kept
+  function parseRosterEx(text) {
+    const out = [];
+    String(text || '').split(/\r?\n/).forEach(line => {
+      const m = line.match(/[^\s,;\t"]+@[^\s,;\t"]+/), email = m ? m[0] : '';
+      const rest = email ? line.replace(email, '').replace(/[,;\t]\s*$/, '').replace(/,\s*,/g, ',') : line;
+      const r = Grade.parseRoster(rest)[0];
+      if (r) { if (email) r.email = email; out.push(r); }
+    });
+    return out;
+  }
   function L() { return S.exam.layout; }
   function rosterOf() { return S.exam.roster || []; }
-  function gradeOf(stu) { return Grade.compute(S.exam, L(), stu, S.scans, rosterOf()); }
+  // ---- naming, roster order and curve (shared by every screen and export) ----
+  const TERMS = n => (n >= 1 && n <= 5 ? 'Spring' : n >= 6 && n <= 7 ? 'Summer' : 'Fall');
+  function termOf(exam) {
+    // the date field is blank on new exams (the printed date line is for students); the term then comes from the day the exam was made
+    let d = String((exam && exam.date) || '');
+    if (!d && exam && exam.created) d = new Date(exam.created).toISOString().slice(0, 10);
+    const m = /^(\d{4})-(\d{1,2})/.exec(d);
+    return m ? TERMS(+m[2]) + ' ' + m[1] : '';
+  }
+  // "Exam 4 - Biochemistry I - Fall 2026": the name of the class PDF and the gradebooks
+  function examFull(exam) { return U.safeName([(exam.title || 'Exam') + (exam.versionOf && exam.version ? ' (Version ' + exam.version + ')' : ''), exam.course, termOf(exam)].map(x => String(x || '').trim()).filter(Boolean).join(' - ')); }
+  // student PDF: "Jane Doe - Exam 4 - Biochemistry I - Fall 2026 (87.5%)"
+  function studentFile(exam, g) { return U.safeName(`${g.name || g.id || 'student'} - ${examFull(exam)} (${U.fmt(g.pct)}%)`); }
+  const nameKey = t => String(t || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  // position of a student in the exam roster (the class roster order); students not on the roster come last
+  function rosterOrder(exam) {
+    const byId = new Map(), byName = new Map(), email = new Map();
+    (exam.roster || []).forEach((r, i) => {
+      const id = String(r.id || '').trim();
+      if (id && !byId.has(id)) byId.set(id, i);
+      if (r.name && !byName.has(nameKey(r.name))) byName.set(nameKey(r.name), i);
+    });
+    return { byId, byName, rank: g => { const id = String(g.id || '').trim(); if (id && byId.has(id)) return byId.get(id); const k = nameKey(g.name); return k && byName.has(k) ? byName.get(k) : -1; } };
+  }
+  function rosterEmail(exam, g) {
+    const id = String(g.id || '').trim(), k = nameKey(g.name);
+    const r = (exam.roster || []).find(x => (id && String(x.id || '').trim() === id) || (k && nameKey(x.name) === k));
+    return r && r.email ? r.email : '';
+  }
+  // curve: the same points for every student (exam.curve.add) plus extra points for one student (stu.extra); both count in totals and percent
+  const curveOf = (exam, stu) => (+(exam.curve && exam.curve.add) || 0) + (+(stu && stu.extra) || 0);
+  function withCurve(exam, stu, g) {
+    g.curve = curveOf(exam, stu);
+    g.email = rosterEmail(exam, g);
+    g.rawTotal = g.total;
+    if (g.curve) { g.total = Math.round((g.total + g.curve) * 100) / 100; g.pct = g.max ? Math.round((g.total / g.max) * 1000) / 10 : 0; }
+    return g;
+  }
+  // students in roster order, then the ones not on the roster (by name, then ID, then scan order)
+  function sortGraded(exam, list) {
+    const ro = rosterOrder(exam);
+    const k = x => { const r = ro.rank(x.g); return r < 0 ? 1e9 : r; };
+    return list.slice().sort((a, b) => (k(a) - k(b)) || String(a.g.name || '~').toLowerCase().localeCompare(String(b.g.name || '~').toLowerCase()) || String(a.g.id || '').localeCompare(String(b.g.id || '')) || ((a.stu.key || 0) - (b.stu.key || 0)));
+  }
+  function gradeOf(stu) { return withCurve(S.exam, stu, Grade.compute(S.exam, L(), stu, S.scans, rosterOf())); }
+  // the students of the open exam in roster order
+  function studsOrdered() { return sortGraded(S.exam, S.students.map(stu => ({ stu, g: gradeOf(stu) }))).map(x => x.stu); }
   async function imgOf(scan) {
     if (!scan || !scan.blob) return null;
     if (S.imgCache.has(scan.id)) return S.imgCache.get(scan.id);
@@ -181,7 +282,7 @@
     v.appendChild(el('div', { class: 'row between' },
       el('h2', {}, 'Exams'),
       el('div', { class: 'row wrap' },
-        el('button', { class: 'btn primary', id: 'btnNewExam', onclick: async () => { S.exam = newExam(); S.exam.layout = Layout.compute(S.exam); await saveExam(false); await selectExam(S.exam.id); go('setup'); } }, 'New exam'),
+        el('button', { class: 'btn primary', id: 'btnNewExam', onclick: async () => { S.exam = newExam(); await prep(S.exam); S.exam.layout = Layout.compute(S.exam); await saveExam(false); await selectExam(S.exam.id); go('setup'); } }, 'New exam'),
         el('button', { class: 'btn', id: 'btnFullBook', title: 'One workbook: all exams side by side by student ID, plus one sheet per exam', disabled: !nGraded, onclick: () => downloadFullGradebook() }, 'Download full gradebook (Excel)'),
         el('label', { class: 'btn' }, 'Import backup', el('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: e => importBackup(e.target.files[0]) })))));
     const dl = Sync.state.list, ok = cloudOk();
@@ -237,17 +338,36 @@
   async function gradedOf(exam) {
     const students = await DB.byExam('students', exam.id);
     const scans = await DB.scanMetas(exam.id);
+    if (!exam.layout) await prep(exam);
     const lay = exam.layout || Layout.compute(exam), roster = exam.roster || [];
-    return students.map(stu => ({ stu, g: Grade.compute(exam, lay, stu, scans, roster) })).sort((a, b) => Grade.sortKey(a.g).localeCompare(Grade.sortKey(b.g)));
+    return sortGraded(exam, students.map(stu => ({ stu, g: withCurve(exam, stu, Grade.compute(exam, lay, stu, scans, roster)) })));
   }
   const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  const gbName = exam => U.safeName((exam.title || 'Exam') + ' - gradebook');
-  function gradebookOf(exam, graded) { return { header: Grade.header(exam), rows: graded.map(x => Grade.row(exam, x.g)) }; }
+  const gbName = exam => examFull(exam);
+  // gradebook columns: Name, Email, Exam grade (%), Total points, Curve / extra, MC subtotal, then every item (no school or exam-name columns: they are in the file name)
+  const GB_PCT = 'Exam grade (%)';
+  function gradebookOf(exam, graded) {
+    const header = ['Name', 'Email', GB_PCT, 'Total points', 'Curve / extra', 'MC subtotal'];
+    (exam.mc || []).forEach((q, i) => header.push('Q' + (i + 1)));
+    (exam.sa || []).forEach((q, i) => header.push('SA' + (i + 1)));
+    header.push('Max points', 'Student ID', 'Status', 'Approval');
+    const rows = graded.map(({ g }) => {
+      const r = [g.name || '', g.email || '', g.pct, g.total, g.curve || 0, g.mcTotal];
+      (exam.mc || []).forEach(q => r.push(g.mc[q.id] ? g.mc[q.id].pts : ''));
+      (exam.sa || []).forEach(q => r.push(g.sa[q.id] && g.sa[q.id].pts !== null ? g.sa[q.id].pts : ''));
+      r.push(g.max, g.id || '', g.status, g.approval);
+      return r;
+    });
+    return { header, rows };
+  }
+  // the Google Sheet keeps its earlier column names (its "All exams" tab reads them)
+  // Drive / Sheets gradebook: exactly the Excel columns, in roster order (the server writes the header and rows as sent)
+  function sheetBookOf(exam, graded) { return gradebookOf(exam, graded); }
   async function examXlsx(exam, graded) {
     const { header, rows } = gradebookOf(exam, graded);
     const stats = itemStats(graded, exam);
     return Export.book([
-      { name: exam.title || 'Grades', header, rows, scale: h => h === 'Percent' },
+      { name: exam.title || 'Grades', header, rows, scale: h => h === GB_PCT },
       { name: 'Item analysis', header: stats[0], rows: stats.slice(1), scale: h => h === '% correct' }]);
   }
   async function examGradebookDownload(exam, kind) {
@@ -273,7 +393,7 @@
     }));
     const header = ['Student ID', 'Name', 'Average %'];
     parts.forEach(p => header.push(p.label + ' %', p.label + ' pts'));
-    const rows = [...people.values()].sort((a, b) => (a.name || '~').toLowerCase().localeCompare((b.name || '~').toLowerCase()) || a.id.localeCompare(b.id)).map(pr => {
+    const rows = [...people.values()].map(pr => {
       const row = [pr.id, pr.name, ''], pcts = [];
       parts.forEach((p, i) => { const c = pr.v[i]; row.push(c ? c.pct : '', c ? c.pts : ''); if (c) pcts.push(c.pct); });
       row[2] = pcts.length ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length * 10) / 10 : '';
@@ -281,7 +401,7 @@
     });
     const sheets = [{ name: 'All exams', header, rows, scale: h => h === 'Average %' || / %$/.test(h),
       footer: [['Colour scale on the percent columns (Excel conditional formatting): green = high, yellow = 50, red = low. Average % is the mean of the exams a student has.']] }];
-    parts.forEach(p => { const { header: hh, rows: rr } = gradebookOf(p.exam, p.graded); sheets.push({ name: p.label, header: hh, rows: rr, scale: h => h === 'Percent' }); });
+    parts.forEach(p => { const { header: hh, rows: rr } = gradebookOf(p.exam, p.graded); sheets.push({ name: p.label, header: hh, rows: rr, scale: h => h === GB_PCT }); });
     return sheets;
   }
   async function downloadFullGradebook() {
@@ -298,7 +418,7 @@
   }
   async function duplicateExam(e) {
     const c = JSON.parse(JSON.stringify(e));
-    c.id = uid('ex_'); c.title = (e.title || 'Exam') + ' (copy)'; c.created = c.updated = Date.now();
+    c.id = uid('ex_'); c.title = (e.title || 'Exam') + ' (copy)'; c.created = c.updated = Date.now(); delete c.printedSig; delete c.versionOf;   // a copy is a new exam: not printed yet, not a version
     c.mc.forEach(q => q.id = uid('q_')); c.sa.forEach(q => q.id = uid('s_'));
     S.exam = c; await saveExam(); S.exam = null; await selectExam(c.id); buildNav(); go('exams');
   }
@@ -341,9 +461,20 @@
       field('Teacher', inp(e, 'teacher', { id: 'f_teacher' })),
       field('Type', kindSelect(Layout.kindOf(e), 'f_kind', k => { e.kind = k; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => rb.click(), 450); }), 'Exam: full cover page. Quiz or Homework: title, name, score and student ID in a strip at the top of page 1'),
       field('Exam title', inp(e, 'title', { id: 'f_title' }, () => buildNavSoon())),
-      field('Date', inp(e, 'date', { id: 'f_date', type: 'date' })),
+      field('Date', inp(e, 'date', { id: 'f_date', type: 'date' }), (e.style || 1) === 2 ? 'The standard style prints the date blank so students write today\'s date. This field only sets the term in file names.' : ''),
       field('Version', inp(e, 'version', { id: 'f_version', maxlength: 4 })),
-      field('Student ID digits', inp(e, 'idDigits', { id: 'f_digits', type: 'number', min: 1, max: 12 }), 'Each digit is a column of bubbles 0-9'),
+      field('Student ID digits', inp(e, 'idDigits', { id: 'f_digits', type: 'number', min: (e.style || 1) === 2 ? 0 : 1, max: 12 }), (e.style || 1) === 2 ? 'Each digit is a column of bubbles 0-9. 0 = no ID grid (the name identifies the student).' : 'Each digit is a column of bubbles 0-9'),
+      field('Page style', (() => {
+        const locked = !!e.printedSig;
+        const sel = el('select', { id: 'f_style', disabled: locked }, el('option', { value: '2', selected: (e.style || 1) === 2 }, 'Standard (minimal cover, two columns, black rule)'), el('option', { value: '1', selected: (e.style || 1) !== 2 }, 'Classic (the look printed before)'));
+        sel.onchange = () => { e.style = +sel.value; if (e.style === 2 && !e.mcColumns) e.mcColumns = 2; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => { rb.click(); go(S.view); }, 500); };
+        return sel;
+      })(), e.printedSig ? 'This exam was already printed, so its layout is locked: scans of it keep reading. Make a new exam or a copy for the new style.' : 'Standard: short front page, name and date lines, no name on inner pages.'),
+      (e.style || 1) === 2 ? field('Multiple choice columns', (() => {
+        const sel = el('select', { id: 'f_mccols', disabled: !!e.printedSig }, el('option', { value: '2', selected: (e.mcColumns || 2) === 2 }, '2 columns'), el('option', { value: '1', selected: e.mcColumns === 1 }, '1 column'));
+        sel.onchange = () => { e.mcColumns = +sel.value; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => rb.click(), 500); };
+        return sel;
+      })(), 'Two columns when the questions fit.') : null,
       field('Cover instructions (optional)', inp(e, 'instructions', { id: 'f_instr', multiline: true, rows: 3, placeholder: 'Leave empty for standard instructions' })));
     v.appendChild(meta);
     const hasLook = e.mc.some(q => q.look) || (e.refPages || []).length || e.sa.some(q => q.kind === 'page');
@@ -406,16 +537,32 @@
           el('div', { class: 'qnum' }, 'SA' + (i + 1)),
           el('div', { class: 'qbody' },
             q.img ? el('div', { class: 'lookimgs' }, el('img', { src: q.img.src, alt: q.kind === 'page' ? 'Written page from your document' : 'Question as in your document', style: q.kind === 'page' ? 'max-width:260px' : '' })) : null,
-            field(q.kind === 'page' ? 'Name of this written page' : 'Prompt', inp(q, 'prompt', { multiline: true, rows: 2, class: 'sa-prompt' })),
+            field(q.kind === 'page' ? 'Name of this written page' : 'Prompt', inp(q, 'prompt', { multiline: true, rows: 2, class: 'sa-prompt', placeholder: 'Math between dollar signs, e.g. $K_{eq} = [B]/[A]$' }, () => { const pv = $('.sa-mathprev[data-i="' + i + '"]'); if (pv) { pv.innerHTML = ''; if (hasMath(q.prompt)) pv.appendChild(mathRich(q.prompt)); } })),
+            el('div', { class: 'sa-mathprev small', 'data-i': i }, hasMath(q.prompt) ? mathRich(q.prompt) : null),
+            q.kind === 'page' ? null : el('div', { class: 'row wrap' }, (q.imgs || []).map((f, k) => el('span', { class: 'figwrap' }, el('img', { class: 'impcrop fig', src: f.src, style: cropW(f), alt: 'Picture ' + (k + 1) }), el('button', { class: 'btn small', type: 'button', onclick: () => { q.imgs.splice(k, 1); saveSoon(); renderSA(); } }, 'Remove'))),
+              picBtn('Add picture to the question', im => { q.imgs = q.imgs || []; q.imgs.push(im); saveSoon(); renderSA(); }, 'sa-pic')),
             el('div', { class: 'row wrap' },
               field('Max points', inp(q, 'max', { type: 'number', min: 0, step: 0.5, class: 'sa-max narrow' })),
               field('Box height (lines)', inp(q, 'lines', { type: 'number', min: 1, max: 28, class: 'sa-lines narrow' })),
+              field('Answer parts (labels, one per line or separated by ;)', (() => {
+                const t = el('textarea', { class: 'sa-parts', rows: 2, placeholder: '1.; 2.; 3.   or   Equation:; Answer:; Units:' });
+                t.value = (q.parts || []).join('\n');
+                t.oninput = () => { const a = t.value.split(/[\n;]+/).map(x => x.trim()).filter(Boolean).slice(0, 12); if (a.length) q.parts = a; else delete q.parts; saveSoon(); };
+                const quick = (txt, list) => el('button', { class: 'btn small', type: 'button', onclick: () => { if (list) q.parts = list; else { delete q.parts; delete q.partCols; } saveSoon(); renderSA(); } }, txt);
+                const nBox = el('input', { type: 'number', min: 2, max: 12, value: 5, class: 'narrow', title: 'How many numbered cells' });
+                return el('div', {}, t,
+                  el('div', { class: 'row wrap' },
+                    el('button', { class: 'btn small', type: 'button', onclick: () => { const n = Math.max(2, Math.min(12, +nBox.value || 5)); q.parts = Array.from({ length: n }, (_, i2) => (i2 + 1) + '.'); saveSoon(); renderSA(); } }, 'Numbered 1 to N'),
+                    nBox,
+                    quick('Single word / formula', ['Equation:', 'Answer:', 'Units:']),
+                    quick('No parts', null)));
+              })()),
               field('Preset comments (comma separated)', (() => { const t = el('input', { class: 'sa-comments' }); t.value = (q.comments || []).join(', '); t.oninput = () => { q.comments = t.value.split(',').map(s => s.trim()).filter(Boolean); saveSoon(); }; return t; })()),
               field('Answer key note (key PDF only)', inp(q, 'key', { class: 'sa-key' }))),
             el('div', { class: 'grid2' },
               field('Typed model answer (optional)', inp(q, 'modelAnswer', { multiline: true, rows: 3, class: 'sa-model', placeholder: 'What a full-credit answer contains' }), 'Optional: supplements the model answer written in this box on the uploaded key'),
               field('Typed rubric (optional)', inp(q, 'rubric', { multiline: true, rows: 3, class: 'sa-rubric', placeholder: '2 pts correct product; 1 pt balanced; 1 pt units' }), 'Optional: points per element, one per line or separated by ;')),
-            field('What was taught in class for this question (optional)', inp(q, 'context', { multiline: true, rows: 3, class: 'sa-context', placeholder: 'The list, steps, terms or drawing the class used' }), 'The AI grades against this, so answers in the class\'s own terms get full credit')),
+            field('What was taught in class for this question (optional)', inp(q, 'context', { multiline: true, rows: 3, class: 'sa-context', placeholder: 'The list, steps, terms or drawing the class used' }), 'TA #1 grades against this, so answers in the class\'s own terms get full credit')),
           el('div', { class: 'qtools' },
             el('button', { class: 'btn small', title: 'Move up', onclick: () => { if (i) { [e.sa[i - 1], e.sa[i]] = [e.sa[i], e.sa[i - 1]]; saveSoon(); renderSA(); } } }, 'Up'),
             el('button', { class: 'btn small danger', onclick: () => { if (confirm('Remove this question?')) { e.sa.splice(i, 1); saveSoon(); renderSA(); } } }, 'Remove'))));
@@ -423,19 +570,51 @@
     };
     renderSA();
 
+    // teacher rules: sent with every TA #1 grade, highest priority
+    const ru = el('textarea', { id: 'teacherRules', rows: 4, placeholder: 'Rules for TA #1, one per line. Example: Do not penalize spelling. Units are required for full credit.' });
+    ru.value = e.rules || '';
+    ru.oninput = () => { e.rules = ru.value; saveSoon(); };
+    v.appendChild(el('div', { class: 'card', id: 'rulesCard' }, el('h3', {}, 'Teacher rules for TA #1'),
+      el('p', { class: 'small muted' }, 'Sent with every written answer under "Teacher rules", above the grading guide and the key. Add or change rules any time; they stay with this exam.'), ru));
+    v.appendChild(versionCard());
     // class context for the AI grader
     const cx = el('textarea', { id: 'classContext', rows: 6, placeholder: 'What this exam covers, as taught in class: chapters, key terms, lists, steps' });
     cx.value = e.classContext || '';
     cx.onchange = () => { e.classContext = cx.value; saveSoon(); };
-    v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Class context for AI grading (optional)'),
-      el('p', { class: 'small muted' }, 'Sent with every written answer so the AI grades by what was taught in class.'), cx));
+    v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Class context for TA #1 (optional)'),
+      el('p', { class: 'small muted' }, 'Sent with every written answer so TA #1 grades by what was taught in class. For the full picture, add a grading guide on Scan > Answer key.'), cx));
     // roster
-    const ro = el('textarea', { id: 'rosterText', rows: 5, placeholder: 'ID,Name\n1234567,Jane Doe' });
-    ro.value = (e.roster || []).map(r => `${r.id},${r.name}`).join('\n');
+    const ro = el('textarea', { id: 'rosterText', rows: 5, placeholder: 'ID,Name,Email\n1234567,Jane Doe,jdoe@example.edu' });
+    ro.value = (e.roster || []).map(r => `${r.id},${r.name}${r.email ? ',' + r.email : ''}`).join('\n');
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Roster (optional)'),
-      el('p', { class: 'small muted' }, 'Paste ID,Name lines (CSV). Scanned IDs are matched to names.'), ro,
-      el('div', { class: 'row' }, el('button', { class: 'btn', id: 'btnSaveRoster', onclick: async () => { e.roster = Grade.parseRoster(ro.value); await saveExam(false); toast(e.roster.length + ' roster entries saved'); } }, 'Save roster'))));
+      el('p', { class: 'small muted' }, 'Paste ID,Name lines (CSV), with the email as a third column if you like. Keep them in the order of your class roster or Blackboard: students are listed in that order everywhere, and the gradebook has the Email column.'), ro,
+      el('div', { class: 'row' }, el('button', { class: 'btn', id: 'btnSaveRoster', onclick: async () => { e.roster = parseRosterEx(ro.value); await saveExam(false); toast(e.roster.length + ' roster entries saved'); } }, 'Save roster'))));
     if (!embedded) v.appendChild(el('div', { class: 'row' }, el('button', { class: 'btn primary', onclick: async () => { await saveExam(); go('print'); } }, 'Continue to Print')));
+  }
+  // ---- versions A / B: a shuffled copy of the exam (multiple choice order), results kept per version and combined ----
+  function versionCard() {
+    const e = S.exam, root = Layout.versionRoot(e);
+    const fam = S.exams.filter(x => Layout.versionRoot(x) === root).sort((a, b) => String(a.version || 'A').localeCompare(String(b.version || 'A')));
+    const sw = el('input', { type: 'checkbox', id: 'verShuffleSA' });
+    const used = new Set(fam.map(x => String(x.version || 'A').toUpperCase()));
+    const next = 'BCDEFGHIJ'.split('').find(c => !used.has(c)) || 'Z';
+    const msg = el('span', { class: 'small', id: 'verMsg', role: 'status' });
+    return el('div', { class: 'card', id: 'versionCard' }, el('h3', {}, 'Versions (A and B)'),
+      el('p', { class: 'small muted' }, 'A new version has the same questions with the multiple-choice order shuffled (the key follows), its own page codes and its own copy of the key. Scans go to the right version by their page code. Results show per version and combined.'),
+      fam.length > 1 ? el('div', { class: 'small', id: 'verList' }, 'Versions of this exam: ', fam.map(x => el('button', { class: 'btn small' + (x.id === e.id ? ' primary' : ''), 'data-id': x.id, onclick: async () => { if (x.id !== e.id) { await saveExam(false); await selectExam(x.id); go(S.view); } } }, 'Version ' + (x.version || 'A')))) : null,
+      el('div', { class: 'row wrap' },
+        el('button', { class: 'btn', id: 'btnMakeVersion', onclick: async () => {
+          try {
+            await saveExam();
+            const ver = Layout.makeVersion(e, next, { shuffleWritten: sw.checked });
+            ver.created = ver.updated = Date.now();
+            await prep(ver); ver.layout = Layout.compute(ver); ver.layoutSig = geomSig(ver.layout);
+            await DB.put('exams', ver); S.exams.unshift(ver);
+            await selectExam(ver.id); buildNav();
+            toast('Version ' + next + ' made: print it from Print', 'good'); go('make');
+          } catch (err) { console.error(err); msg.textContent = 'Could not make the version: ' + err.message; }
+        } }, 'Make version ' + next),
+        el('label', { class: 'small row tight' }, sw, ' also shuffle the written questions'), msg));
   }
   const buildNavSoon = (() => { let t; return () => { clearTimeout(t); t = setTimeout(buildNav, 600); }; })();
 
@@ -463,7 +642,9 @@
       q.choices.forEach((c, k) => {
         const t = el('input', { class: 'mc-choice', placeholder: 'Choice ' + Layout.LETTERS[k] });
         t.value = c; t.oninput = () => { q.choices[k] = t.value; saveSoon(); };
-        choicesBox.appendChild(el('div', { class: 'choice' }, el('span', { class: 'bub' }, Layout.LETTERS[k]), t));
+        choicesBox.appendChild(el('div', { class: 'choice' }, el('span', { class: 'bub' }, Layout.LETTERS[k]), t,
+          picBtn(q.choiceImgs && q.choiceImgs[k] ? 'Change picture' : 'Picture', im => { q.choiceImgs = q.choiceImgs || []; while (q.choiceImgs.length < q.choices.length) q.choiceImgs.push(null); q.choiceImgs[k] = im; saveSoon(); drawChoices(); drawPrev(); }, 'mc-chpic'),
+          q.choiceImgs && q.choiceImgs[k] ? el('button', { class: 'btn small', type: 'button', title: 'Remove the picture of this choice', onclick: () => { q.choiceImgs[k] = null; saveSoon(); drawChoices(); drawPrev(); } }, 'Remove picture') : null));
       });
       ansSel.innerHTML = '';
       ansSel.appendChild(el('option', { value: '' }, 'Key?'));
@@ -473,14 +654,14 @@
     const prev = el('div', { class: 'mc-preview small' });
     const drawPrev = () => {
       prev.innerHTML = '';
-      const has = Layout.hasMarkup([q.stem, ...q.choices].join(' ')) || (q.imgs || []).length || (q.choiceImgs || []).some(Boolean);
+      const has = Layout.hasMarkup([q.stem, ...q.choices].join(' ')) || hasMath([q.stem, ...q.choices].join(' ')) || (q.imgs || []).length || (q.choiceImgs || []).some(Boolean);
       prev.classList.toggle('hidden', !has);
       if (!has) return;
       prev.appendChild(el('div', { class: 'muted' }, 'Printed as:'));
-      prev.appendChild(el('div', {}, richText(q.stem)));
+      prev.appendChild(el('div', {}, mathRich(q.stem)));
       (q.imgs || []).forEach((f, k) => prev.appendChild(el('span', { class: 'figwrap' }, el('img', { class: 'impcrop fig', src: f.src, style: cropW(f), alt: 'Figure ' + (k + 1) }),
         el('button', { class: 'btn small', title: 'Remove this picture from the question', onclick: () => { q.imgs.splice(k, 1); saveSoon(); drawPrev(); } }, 'Remove'))));
-      prev.appendChild(el('ol', { class: 'impchoices' }, q.choices.map((c, k) => el('li', { class: 'impchoice' }, el('span', { class: 'bub' }, Layout.LETTERS[k]), el('span', {}, richText(c)),
+      prev.appendChild(el('ol', { class: 'impchoices' }, q.choices.map((c, k) => el('li', { class: 'impchoice' }, el('span', { class: 'bub' }, Layout.LETTERS[k]), el('span', {}, mathRich(c)),
         q.choiceImgs && q.choiceImgs[k] ? el('img', { class: 'impcrop fig', src: q.choiceImgs[k].src, style: cropW(q.choiceImgs[k]), alt: 'Picture of choice ' + Layout.LETTERS[k] }) : null))));
     };
     choicesBox.addEventListener('input', drawPrev);
@@ -501,10 +682,11 @@
       el('div', { class: 'qnum' }, (q.label || i + 1) + '.'),
       el('div', { class: 'qbody' },
         lookBox,
-        inp(q, 'stem', { multiline: true, rows: 2, class: 'mc-stem', placeholder: 'Question text (optional)' }, drawPrev),
+        inp(q, 'stem', { multiline: true, rows: 2, class: 'mc-stem', placeholder: 'Question text (optional). Math between dollar signs: $\\Delta G = \\Delta H - T\\Delta S$' }, drawPrev),
         choicesBox,
         prev,
-        el('div', { class: 'row wrap' }, nSel, field('Correct', ansSel), field('Points', inp(q, 'points', { type: 'number', min: 0, step: 0.5, class: 'narrow mc-points' })))),
+        el('div', { class: 'row wrap' }, nSel, field('Correct', ansSel), field('Points', inp(q, 'points', { type: 'number', min: 0, step: 0.5, class: 'narrow mc-points' })),
+          picBtn('Add picture to the question', im => { q.imgs = q.imgs || []; q.imgs.push(im); saveSoon(); drawPrev(); }, 'mc-pic'))),
       el('div', { class: 'qtools' },
         el('button', { class: 'btn small', onclick: () => { if (i) { [e.mc[i - 1], e.mc[i]] = [e.mc[i], e.mc[i - 1]]; saveSoon(); rerender(); } } }, 'Up'),
         el('button', { class: 'btn small', onclick: () => { if (i < e.mc.length - 1) { [e.mc[i + 1], e.mc[i]] = [e.mc[i], e.mc[i + 1]]; saveSoon(); rerender(); } } }, 'Down'),
@@ -591,7 +773,7 @@
     const blob = Layout.buildPDF(e, L(), {}).output('blob');
     const pdf = (await U.blobToDataURL(blob)).split(',')[1];
     const exam = JSON.parse(JSON.stringify(e));
-    ['layout', 'layoutSig', 'printedSig', 'keyScan', 'keyHold', 'keySource', 'roster', 'created', 'updated'].forEach(k => delete exam[k]);
+    ['layout', 'layoutSig', 'printedSig', 'keyScan', 'keyHold', 'keySource', 'roster', 'created', 'updated', 'guide', 'curve'].forEach(k => delete exam[k]);
     exam.kind = Layout.kindOf(e);
     const keyBoxes = {};
     const ks = e.keyScan;
@@ -622,12 +804,62 @@
 
   // ---------------- Exam template: download a Word template, make an exam here, or upload an existing exam ----------------
   function aiImportOn() { return aiOn(); }
+  // ---- creator bundle: the exam, its key, the grader instructions and the grading guide, given once ----
+  const BUNDLE = { key: null, guide: '', rules: '' };
+  async function readTextFile(f) { return await f.text(); }
+  async function keyFromDoc(f) {
+    const src = await Maker.readFiles([f], () => {});
+    const det = Maker.parse(src.text, src.media);
+    const mc = (det.mc || []).map(q => q.correct !== null && q.correct !== undefined && q.correct >= 0 ? Maker.LET[q.correct] : '');
+    if (!mc.some(Boolean)) {   // a plain list "1. B  2. C" or "ABDCE"
+      const t = String(src.text || ''), m = []; let r; const re = /(?:^|[\s,;])(\d{1,3})\s*[.):\-]?\s*\(?([A-Ea-e])\)?(?=[\s,;.]|$)/g;
+      while ((r = re.exec(t))) m[+r[1] - 1] = r[2].toUpperCase();
+      for (let i = 0; i < m.length; i++) mc[i] = m[i] || '';
+      if (!mc.some(Boolean)) { const only = t.replace(/[^A-Ea-e]/g, ''); if (/^[A-Ea-e]{3,}$/.test(t.replace(/\s/g, ''))) only.toUpperCase().split('').forEach((c, i) => { mc[i] = c; }); }
+    }
+    return { name: f.name, mc, sa: (det.sa || []).map(q => ({ key: q.key || '', rubric: q.rubric || '' })) };
+  }
+  function applyBundle(ex) {
+    const b = S.bundle; if (!b) return;
+    if (b.key) {
+      ex.mc.forEach((q, i) => { if (!q.answer && b.key.mc[i]) q.answer = b.key.mc[i]; });
+      ex.sa.forEach((q, i) => { const k = b.key.sa[i]; if (k) { if (!q.modelAnswer && k.key) { q.modelAnswer = k.key; q.key = k.key; } if (!q.rubric && k.rubric) q.rubric = k.rubric; } });
+      ex.keySource = { type: 'bundle', at: Date.now(), label: b.key.name };
+    }
+    if (b.guide) ex.guide = b.guide;
+    if (b.rules) ex.rules = b.rules;
+    S.bundle = null;
+  }
+  function bundleCard(status) {
+    const say = t => { const b = $('#bundleStatus'); if (b) b.textContent = t; };
+    const exFile = el('input', { type: 'file', id: 'bndExam', accept: '.docx,.pdf,.txt,.jpg,.jpeg,.png' });
+    const keyFile = el('input', { type: 'file', id: 'bndKey', accept: '.docx,.pdf,.txt' });
+    const guideFile = el('input', { type: 'file', id: 'bndGuide', accept: '.md,.markdown,.txt' });
+    const rules = el('textarea', { id: 'bndRules', rows: 3, placeholder: 'Grader instructions for TA #1, one per line. Example: Half credit if the units are missing.' });
+    const lab = (t, i) => el('label', { class: 'tplfield wide' }, el('span', {}, t), i);
+    return el('div', { class: 'card tplcard', id: 'tplCardBundle' },
+      el('h3', {}, 'Exam bundle: exam, key, grader instructions and grading guide'),
+      el('p', { class: 'small' }, 'Give everything once. The app builds the exam, keeps the key, the instructions and the guide with it (on this device and on Google Drive), and later scans of this exam are graded without uploading anything again. Written answers wait for you to press "Grade written answers with TA #1".'),
+      lab('The exam (Word or PDF)', exFile), lab('The answer key (Word, PDF or text, optional)', keyFile), lab('Grader instructions (text, optional)', rules), lab('Grading guide (.md or .txt, optional)', guideFile),
+      el('div', { class: 'row wrap' }, el('button', { class: 'btn primary', id: 'btnBundleBuild', onclick: async () => {
+        const f = exFile.files[0];
+        if (!f) { say('Choose the exam file first.'); return; }
+        try {
+          say('Reading the bundle...');
+          const b = { key: null, guide: '', rules: rules.value.trim() };
+          if (keyFile.files[0]) b.key = await keyFromDoc(keyFile.files[0]);
+          if (guideFile.files[0]) b.guide = (await readTextFile(guideFile.files[0])).slice(0, 60000);
+          S.bundle = b;
+          await importFiles([f], el('span'));
+        } catch (err) { console.error(err); say('Could not read the bundle: ' + err.message); }
+      } }, 'Build exam from bundle'), el('span', { class: 'small', id: 'bundleStatus', role: 'status' })));
+  }
   function viewTemplate(v) {
     v.appendChild(el('h2', {}, 'Create'));
     v.appendChild(el('p', { class: 'muted' }, 'Start here. Fill the Word template, type the exam in the app, or convert an exam you already have; either way the app prints the bubble exam that it scans and grades.'));
     const st = S.settings;
     const status = el('div', { class: 'small', id: 'impStatus', role: 'status', 'aria-live': 'polite' });
-    const onFiles = ev => { const f = Array.from(ev.target.files || []); ev.target.value = ''; if (f.length) importFiles(f, status); };
+    const onFiles = ev => { const f = Array.from(ev.target.files || []); ev.target.value = ''; S.bundle = null; if (f.length) importFiles(f, status); };
     const ACCEPT = '.docx,.pdf,.txt,.jpg,.jpeg,.png,application/pdf,text/plain,image/jpeg,image/png,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     const up = el('input', { type: 'file', id: 'tplUpload', class: 'hidden', multiple: true, accept: ACCEPT, onchange: onFiles });
     const up1 = el('input', { type: 'file', id: 'tplUploadWord', class: 'hidden', accept: '.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document', onchange: onFiles });
@@ -650,9 +882,10 @@
       } catch (err) { console.error(err); tstat.textContent = 'Could not build the template: ' + err.message; toast('Could not build the template', 'bad'); }
     };
     v.appendChild(el('div', { class: 'tplcards' },
+      bundleCard(status),
       el('div', { class: 'card tplcard', id: 'tplCardWord' },
         el('h3', {}, 'Word template (fill in Word, then upload)'),
-        el('p', { class: 'small' }, 'A Word file that looks like the printed exam, with the bubbles, ID grid and answer boxes already in place. Type each question and its choices in the grey boxes, pick the correct answer from the drop-down and set the points. No AI is used to read it back.'),
+        el('p', { class: 'small' }, 'A Word file that looks like the printed exam, with the bubbles, ID grid and answer boxes already in place. Type each question and its choices in the grey boxes, pick the correct answer from the drop-down and set the points. It is read back without any automatic reading.'),
         el('div', { class: 'tplopts' }, lab('Type', tKind), lab('Multiple-choice questions', nMC), lab('Choices per question', nCh), lab('Written questions', nSA), lab('Student ID digits', nDig), el('label', { class: 'tplfield wide' }, el('span', {}, 'Exam title'), tTitle)),
         el('p', { class: 'small muted' }, 'School, course and teacher come from Settings. You can add or delete question blocks in Word later.'),
         el('div', { class: 'row wrap' },
@@ -662,15 +895,15 @@
         el('p', { class: 'small', id: 'tplPrintNote' }, el('strong', {}, 'Fill the Word template, upload it here, then print from the app (Print). '), "Don't print the Word file directly; the app's print has exact bubble positions.")),
       el('div', { class: 'card tplcard' },
         el('h3', {}, 'Type it here (Make exam)'),
-        el('p', { class: 'small' }, 'Type the questions, choices, correct answers and points here, watch the printed pages update, then print. The exam PDF and the answer key are generated for you. No AI needed.'),
+        el('p', { class: 'small' }, 'Type the questions, choices, correct answers and points here, watch the printed pages update, then print. The exam PDF and the answer key are generated for you.'),
         el('div', { class: 'row wrap' },
           el('button', { class: 'btn primary', id: 'btnMakeExam', onclick: async () => { const ex = newExam(); S.exam = ex; await saveExam(); await selectExam(ex.id); buildNav(); go('make'); } }, 'Make exam'),
           S.exam ? el('button', { class: 'btn', id: 'btnMakeCurrent', onclick: () => go('make') }, 'Edit "' + (S.exam.title || 'current exam').slice(0, 28) + '"') : null)),
       el('div', { class: 'card tplcard' },
-        el('h3', {}, 'Convert an exam in another format (uses AI only if needed)'),
-        el('p', { class: 'small' }, 'Word (.docx), PDF, text, or photos of the pages. Typed exams with numbered questions and lettered choices are read without AI; AI reads scans and unusual layouts. You check the questions before the exam is created. Figures are not copied.'),
+        el('h3', {}, 'Convert an exam in another format (uses TA #1 only if needed)'),
+        el('p', { class: 'small' }, 'Word (.docx), PDF, text, or photos of the pages. Typed exams with numbered questions and lettered choices are read directly; TA #1 reads scans and unusual layouts. You check the questions before the exam is created. Figures are not copied.'),
         el('label', { class: 'btn primary', for: 'tplUpload' }, 'Upload my exam', up),
-        el('p', { class: 'small muted' }, aiImportOn() ? 'AI reading is on: scanned pages and unusual layouts are read with Gemini through your server.' : 'Scanned pages and unusual layouts need AI reading (Settings > AI). Typed documents work without it.'),
+        el('p', { class: 'small muted' }, aiImportOn() ? 'TA #1 reading is on: scanned pages and unusual layouts are read through your server.' : 'Scanned pages and unusual layouts need TA #1 (Settings > Grading). Typed documents work without it.'),
         status)));
   }
 
@@ -703,12 +936,12 @@
       if (nImg) res.warnings.push({ level: 'info', msg: `The document contains ${src.figures} picture(s); ${nImg} were placed in the questions they belong to. Check them below.` });
       else res.warnings.push({ level: 'warn', msg: `The document contains ${src.figures} picture(s) or figure(s). Figures are not copied; add them by hand.` });
     }
-    if (src.scanned && res.source !== 'ai' && res.source !== 'pdf') res.warnings.push({ level: 'warn', msg: `${src.scanned} page(s) are images without a text layer (scans or photos). They can only be read with AI reading` + (aiImportOn() ? '.' : ' (Settings > AI grading > tick the box).') });
+    if (src.scanned && res.source !== 'ai' && res.source !== 'pdf') res.warnings.push({ level: 'warn', msg: `${src.scanned} page(s) are images without a text layer (scans or photos). They can only be read by TA #1` + (aiImportOn() ? '.' : ' (Settings > Grading > turn TA #1 on).') });
   }
   async function runAiImport() {
     const imp = S.imp; if (!imp || imp.busy) return;
     const st = S.settings, ai = st.ai;
-    imp.busy = 'Starting AI reading...'; imp.aiError = '';
+    imp.busy = 'Starting TA #1 reading...'; imp.aiError = '';
     const upd = t => { imp.busy = t; const b = $('#impAiStatus'); if (b) b.textContent = t; };
     if (S.view === 'import') go('import');
     try {
@@ -737,22 +970,22 @@
     const warns = r.warnings.filter(w => w.level !== 'info'), infos = r.warnings.filter(w => w.level === 'info');
     v.appendChild(el('h2', {}, 'Check the imported questions'));
     v.appendChild(el('div', { class: 'card', id: 'impSummary' },
-      el('p', {}, el('strong', {}, imp.src.name), el('span', { class: 'muted' }, ' | read by ' + (r.source === 'ai' ? `AI (Gemini, ${r.requests} request${r.requests > 1 ? 's' : ''}): compare with your document` : r.source === 'template' ? 'the Word template reader (no AI)' : r.source === 'pdf' ? 'the page layout reader (no AI)' : 'the document parser'))),
+      el('p', {}, el('strong', {}, imp.src.name), el('span', { class: 'muted' }, ' | read by ' + (r.source === 'ai' ? `TA #1 (${r.requests} request${r.requests > 1 ? 's' : ''}): compare with your document` : r.source === 'template' ? 'the Word template reader' : r.source === 'pdf' ? 'the page layout reader' : 'the document parser'))),
       el('div', { class: 'row tight' }, el('label', { class: 'small', for: 'impKind' }, 'Type '), kindSelect(imp.kind || r.kind || 'exam', 'impKind', k => { imp.kind = k; schedulePreview(100); })),
       el('p', { id: 'impCounts' }, `${mcs.length} multiple choice (${nKey} with the correct answer), ${r.sa.length + nW} written` + (r.srcPages ? `, ${(r.pages || []).filter(p => p.kind === 'reference').length} reference page(s), ${r.mc.reduce((a, q) => a + (q.imgs || []).length + (q.choiceImgs || []).filter(Boolean).length, 0)} figure(s).` : '.')),
       imp.busy ? el('p', { class: 'warntext', id: 'impAiStatus' }, imp.busy) : null,
-      imp.aiError ? el('p', { class: 'warntext', id: 'impAiError' }, 'AI reading failed: ' + imp.aiError) : null,
-      !aiImportOn() && imp.incomplete ? el('p', { class: 'small muted' }, 'Some of this document could not be read automatically. Turn on AI reading in Settings (Apps Script server with a Gemini key) to read scans and unusual layouts, or fix the document using the blank template format.') : null,
+      imp.aiError ? el('p', { class: 'warntext', id: 'impAiError' }, 'TA #1 reading failed: ' + taText(imp.aiError)) : null,
+      !aiImportOn() && imp.incomplete ? el('p', { class: 'small muted' }, 'Some of this document could not be read automatically. Turn on TA #1 in Settings (needs the Apps Script server) to read scans and unusual layouts, or fix the document using the blank template format.') : null,
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn primary', id: 'btnImpCreate', disabled: !(mcs.length + r.sa.length + nW) || !!imp.busy, onclick: () => createFromImport() }, 'Create exam from this'),
-        aiImportOn() && r.source !== 'template' ? el('button', { class: 'btn', id: 'btnImpAI', disabled: !!imp.busy, onclick: () => runAiImport() }, imp.ai ? 'Read again with AI' : 'Use AI to read my exam') : null,
+        aiImportOn() && r.source !== 'template' ? el('button', { class: 'btn', id: 'btnImpAI', disabled: !!imp.busy, onclick: () => runAiImport() }, imp.ai ? 'Read again with TA #1' : 'Use TA #1 to read my exam') : null,
         imp.ai && r.source === 'ai' ? el('button', { class: 'btn', id: 'btnImpParser', onclick: () => { imp.res = imp.det; go('import'); } }, 'Show document parser result') : null,
-        imp.ai && r.source !== 'ai' ? el('button', { class: 'btn', id: 'btnImpShowAI', onclick: () => { imp.res = imp.ai; go('import'); } }, 'Show AI result') : null,
+        imp.ai && r.source !== 'ai' ? el('button', { class: 'btn', id: 'btnImpShowAI', onclick: () => { imp.res = imp.ai; go('import'); } }, 'Show TA #1 result') : null,
         el('button', { class: 'btn', onclick: () => go('template') }, 'Choose another file'))));
     if (warns.length || infos.length || r.skipped.length) {
       v.appendChild(el('div', { class: 'card ' + (warns.length ? 'warn' : ''), id: 'impWarnings' },
         el('h3', {}, warns.length ? `Check these (${warns.length})` : 'Notes'),
-        el('ul', { class: 'warnlist' }, [...warns, ...infos].map(w => el('li', { class: w.level === 'info' ? 'muted' : '' }, w.msg, w.raw ? el('div', { class: 'rawtext' }, w.raw) : null))),
+        el('ul', { class: 'warnlist' }, [...warns, ...infos].map(w => el('li', { class: w.level === 'info' ? 'muted' : '' }, taText(w.msg), w.raw ? el('div', { class: 'rawtext' }, w.raw) : null))),
         r.skipped.length ? el('details', { id: 'impSkipped' }, el('summary', {}, `Text not imported (${r.skipped.length} line${r.skipped.length > 1 ? 's' : ''}): check that no question is in it`),
           el('ul', { class: 'warnlist' }, r.skipped.map(x => el('li', {}, el('span', { class: 'rawtext' }, x.raw), el('span', { class: 'muted small' }, ' (' + x.why + ')'))))) : null));
     }
@@ -785,7 +1018,7 @@
     if (r.sa.length || !r.srcPages) v.appendChild(saBox);
     if (r.pages && r.pages.length) {
       const pb = el('div', { class: 'card', id: 'impPages' }, el('h3', {}, `Pages that are not multiple choice (${r.pages.length})`),
-        el('p', { class: 'small muted' }, 'Written pages are printed with the student name line and page code, graded as one written item (AI or by hand; upload a filled copy as the key). Reference pages are printed but never graded.'));
+        el('p', { class: 'small muted' }, 'Written pages are printed with the student name line and page code, graded as one written item (TA #1 or by hand; upload a filled copy as the key). Reference pages are printed but never graded.'));
       r.pages.forEach((p, i) => {
         const sel = el('select', { class: 'imp-pkind', 'data-i': i }, (p.kind === 'cover' || p.kind === 'extra' ? ['cover', 'extra', 'reference', 'ignored'] : ['written', 'reference', 'ignored']).map(k => el('option', { value: k, selected: p.kind === k }, KIND_LABEL[k])));
         sel.onchange = () => { p.kind = sel.value; rerender(); };
@@ -887,7 +1120,7 @@
     try {
       const ex = Maker.toExam(newExam(), S.imp.res);
       if (S.imp.kind) ex.kind = S.imp.kind;
-      ex.layout = Layout.compute(ex);
+      await prep(ex); ex.layout = Layout.compute(ex);
       const doc = Layout.buildPDF(ex, ex.layout, {});
       const pdf = await pdfjsLib.getDocument({ data: doc.output('arraybuffer') }).promise;
       const figs = [];
@@ -909,6 +1142,7 @@
     const imp = S.imp; if (!imp) return;
     const ex = Maker.toExam(newExam(), imp.res);
     if (imp.kind) ex.kind = imp.kind;
+    applyBundle(ex);
     S.exam = ex; await saveExam(); await selectExam(ex.id); buildNav();
     toast(`Exam created: ${ex.mc.length} multiple choice, ${ex.sa.length} written`, 'good');
     go('make');
@@ -959,7 +1193,7 @@
       el('div', { class: 'lastcap', id: 'lastCap' }));
     const upCard = el('div', { class: 'card' },
       el('h3', {}, 'Upload student scans'),
-      el('p', { class: 'small muted' }, 'PDF files from a scanner or photos of pages. Each file may hold one student or a whole class; a cover page starts a new student. Grading starts automatically.'),
+      el('p', { class: 'small muted' }, 'PDF files from a scanner or photos of pages. Each file may hold one student or a whole class; a cover page starts a new student. Multiple choice is graded at once; written answers wait until you press "Grade written answers with TA #1" (Grade or Results), or grade them yourself.'),
       el('label', { class: 'btn' }, 'Choose PDF or image files', el('input', { type: 'file', id: 'fileInput', multiple: true, accept: 'application/pdf,image/*', class: 'hidden', onchange: ev => { ingestFiles(Array.from(ev.target.files)).catch(err => { console.error(err); const pr = $('#progress'); if (pr) pr.textContent = 'Error: ' + err.message; toast('Error: ' + err.message, 'bad'); }); ev.target.value = ''; } })),
       el('div', { id: 'progress', class: 'small muted' }));
     v.appendChild(el('div', { class: 'grid2 top' }, camCard, upCard));
@@ -1008,7 +1242,7 @@
             cover && cover.nameCrop ? el('img', { class: 'namecrop', src: cover.nameCrop, alt: 'Handwritten name' }) : el('span', { class: 'muted small' }, 'no cover'),
             field('ID', idIn),
             nameIn,
-            stu.nameAI && stu.nameAI.confidence !== 'high' && !stu.nameChecked ? el('span', { class: 'badge bad', title: 'Read by AI: ' + (stu.nameAI.name || '') }, 'name?') : null,
+            stu.nameAI && stu.nameAI.confidence !== 'high' && !stu.nameChecked ? el('span', { class: 'badge bad', title: 'Read by TA #1: ' + (stu.nameAI.name || '') }, 'name?') : null,
             g.idOk ? null : el('span', { class: 'badge bad' }, 'ID?')),
           el('div', { class: 'row' },
             el('button', { class: 'btn small', onclick: () => { S.session.studentId = stu.id; toast('Camera will add pages to student ' + (idx + 1)); } }, 'Scan into'),
@@ -1118,8 +1352,8 @@
     t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
     return t.toDataURL('image/jpeg', 0.7);
   }
-  function analyzeInto(scan, rg, canvas) {
-    const lay = L();
+  function analyzeInto(scan, rg, canvas, lay0) {
+    const lay = lay0 || L();
     const a = CV.analyzePage(rg, lay, scan.page, S.settings.omr);
     scan.omr = a.mc; scan.idRead = a.id; scan.black = a.black;
     if (scan.page === 1 && canvas) {
@@ -1131,12 +1365,12 @@
       scan.nameCrop = cc.toDataURL('image/jpeg', 0.8);
     }
   }
-  async function reanalyze(scan) {
+  async function reanalyze(scan, lay0) {
     if (!scan.ok || !scan.page) { scan.omr = null; scan.idRead = null; return; }
     const im = await imgOf(scan);
     const c = CV.canvasOf(Layout.RW, Layout.RH); const ctx = c.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(im, 0, 0);
-    analyzeInto(scan, CV.grayOf(ctx.getImageData(0, 0, c.width, c.height)), c);
+    analyzeInto(scan, CV.grayOf(ctx.getImageData(0, 0, c.width, c.height)), c, lay0);
   }
   async function rereadAll() {
     const p = $('#progress');
@@ -1175,6 +1409,31 @@
     }
   }
 
+  // pages whose code belongs to another version of this exam (A, B) are filed under that version, read with its own layout
+  async function routeVersions(batch) {
+    const moved = new Set();
+    const root = Layout.versionRoot(S.exam);
+    const sibs = S.exams.filter(x => x.id !== S.exam.id && Layout.versionRoot(x) === root && x.layout);
+    if (!sibs.length) return moved;
+    const by = new Map();
+    batch.forEach(sc => {
+      if (!sc.ok || !sc.page || !sc.foreign || !sc.hash) return;
+      const sib = sibs.find(x => x.layout.hash === sc.hash);
+      if (sib) { if (!by.has(sib.id)) by.set(sib.id, { sib, list: [] }); by.get(sib.id).list.push(sc); }
+    });
+    for (const { sib, list } of by.values()) {
+      for (const sc of list) { sc.examId = sib.id; sc.foreign = false; sc.warnings = (sc.warnings || []).filter(w => !/different exam/.test(w)); await reanalyze(sc, sib.layout); moved.add(sc); }
+      const studs = await DB.byExam('students', sib.id);
+      const last = studs.slice().sort((a, b) => b.key - a.key)[0];
+      const nk = studs.reduce((m, x) => Math.max(m, x.key || 0), 0) + 1;
+      const created = Grade.group(list, studs, last && last.id, sib.id, nk);
+      for (const st of created) await DB.put('students', st);
+      for (const sc of list) await DB.put('scans', sc);
+      if (Sync.markDirty) Sync.markDirty(sib.id);
+      toast(`${list.length} page(s) belong to version ${sib.version || ''} and were filed there. Open that version to review them.`, 'good');
+    }
+    return moved;
+  }
   async function ingestFiles(files) {
     const p = $('#progress');
     let total = 0;
@@ -1190,7 +1449,8 @@
           batch.push(await makeScan(src, w, h, batchSeq, idx === null ? batch.length : idx, label));
         });
       }
-      await commitBatch(batch, true);
+      const moved = await routeVersions(batch);
+      await commitBatch(batch.filter(sc => !moved.has(sc)), true);
       total += batch.length;
     }
     if (p) p.textContent = `Processed ${total} page(s).`;
@@ -1204,12 +1464,13 @@
     if (!S.exam) return;
     if (keyHoldOn()) { await keyIngestHook(announce); return; }   // a key waits for confirmation: nothing is graded yet
     readNames().catch(err => console.warn('name reading', err));
-    const n = enqueueMissing();
+    // TA #1 starts only when the teacher presses "Grade written answers with TA #1" (or has turned on Settings > Grading > start automatically)
+    const n = S.settings.autoTA ? enqueueMissing() : 0;
     const nStu = S.students.length;
     if (announce && nStu) {
       const ungraded = S.students.reduce((a, s) => a + gradeOf(s).ungraded, 0);
-      if (n) toast(`${nStu} student(s): multiple choice graded. AI is grading ${n} written answer(s) in the background.`, 'good');
-      else if (ungraded && S.exam.sa.length) toast(`${nStu} student(s): multiple choice graded. ${ungraded} written answer(s) need grading${aiOn() ? '' : ' (AI grading is off)'}.`);
+      if (n) toast(`${nStu} student(s): multiple choice graded. TA #1 is grading ${n} written answer(s) in the background.`, 'good');
+      else if (ungraded && S.exam.sa.length) toast(`${nStu} student(s): multiple choice graded. ${ungraded} written answer(s) wait for you: grade them yourself, or press "Grade written answers with TA #1" on Grade or Results.`);
       else toast(`${nStu} student(s) graded. Review on Results, then approve.`, 'good');
     }
     autoApproveSoon(S.students);
@@ -1304,10 +1565,68 @@
         el('button', { class: 'btn', id: 'btnKeyScans', title: 'Scan the filled key together with the student papers', onclick: () => armKey('scans').catch(keyErr) }, 'Key in the scans'),
         el('button', { class: 'btn', id: 'btnAutoKey', title: 'Build the key from the students\' scanned work', onclick: () => armKey('auto').catch(keyErr) }, 'Auto key'),
         el('span', { class: 'small muted', id: 'keyProgress' })),
+      el('div', { class: 'row wrap', id: 'guideRow' },
+        el('label', { class: 'btn', id: 'btnUploadGuide', title: 'A .md or .txt file with the class material and everything to look for' }, 'Upload grading guide (.md or .txt)',
+          el('input', { type: 'file', id: 'guideInput', accept: '.md,.markdown,.txt,text/markdown,text/plain', class: 'hidden', onchange: ev => { const f = ev.target.files[0]; ev.target.value = ''; uploadGuide(f).catch(err => { GUI.msg = 'Could not read the file: ' + err.message; renderGuide(); }); } })),
+        el('button', { class: 'btn', id: 'btnMakeGuide', title: 'TA #1 writes a guide from the questions, keys, rubrics and class context', onclick: () => makeGuide() }, 'Make grading guide'),
+        el('span', { class: 'small', id: 'guideStatus' })),
+      el('div', { id: 'guideBox' }),
       el('p', { class: 'small muted' }, `Load key copies the key of another saved exam. Key in the scans: scan the filled key with the student papers; it is recognised by the student ID ${keyZeroId()} bubbled on its cover. Auto key: the app proposes the key from the students' work; you confirm or edit it before anything is graded.`),
       el('div', { id: 'keySummary' }));
+    card.insertBefore(el('p', { class: 'keyonfile', id: 'keyOnFile', role: 'status' }), card.children[1]);
     renderKeySummary(card.querySelector('#keySummary'));
+    setTimeout(renderGuide, 0);
     return card;
+  }
+  // ---- grading guide: markdown with the class material and everything to look for; sent with every written answer ----
+  const GUI = { open: false, busy: false, msg: '', draft: '' };
+  function renderGuide() {
+    const st = $('#guideStatus'), box = $('#guideBox'); if (!st || !box || !S.exam) return;
+    const e = S.exam, n = wordsOf(e.guide);
+    renderKeyOnFile();
+    st.textContent = n ? `Grading guide: loaded (${n} words)` : 'Grading guide: none yet';
+    st.className = 'small' + (n ? '' : ' muted');
+    const mk = $('#btnMakeGuide'); if (mk) mk.disabled = GUI.busy;
+    box.innerHTML = '';
+    if (GUI.msg) box.appendChild(el('p', { class: 'small', id: 'guideMsg', role: 'status' }, GUI.msg));
+    if (!GUI.open) {
+      if (n) box.appendChild(el('div', { class: 'row wrap' }, el('button', { class: 'btn small', id: 'btnEditGuide', onclick: () => { GUI.open = true; GUI.draft = e.guide || ''; GUI.msg = ''; renderGuide(); } }, 'View or edit the guide')));
+      return;
+    }
+    const ta = el('textarea', { id: 'guideText', rows: 16, class: 'guidearea', 'aria-label': 'Grading guide' });
+    ta.value = GUI.draft;
+    ta.oninput = () => { GUI.draft = ta.value; };
+    box.appendChild(ta);
+    box.appendChild(el('div', { class: 'row wrap' },
+      el('button', { class: 'btn primary', id: 'btnSaveGuide', onclick: async () => { e.guide = GUI.draft.trim() ? GUI.draft : ''; await saveExam(false); GUI.open = false; GUI.msg = e.guide ? 'Grading guide saved.' : 'Grading guide removed.'; renderGuide(); } }, 'Save grading guide'),
+      el('button', { class: 'btn', id: 'btnCloseGuide', onclick: () => { GUI.open = false; GUI.msg = ''; renderGuide(); } }, 'Close without saving'),
+      n ? el('button', { class: 'btn', id: 'btnRemoveGuide', onclick: async () => { e.guide = ''; await saveExam(false); GUI.open = false; GUI.msg = 'Grading guide removed.'; renderGuide(); } }, 'Remove the guide') : null));
+  }
+  async function uploadGuide(file) {
+    if (!file) return;
+    const text = await file.text();
+    if (!text.trim()) { GUI.msg = 'That file is empty.'; renderGuide(); return; }
+    GUI.draft = text; GUI.open = true; GUI.msg = `Read ${file.name} (${wordsOf(text)} words). Check it, then save.`;
+    renderGuide();
+  }
+  async function makeGuide() {
+    const e = S.exam, st = S.settings;
+    const say = t => { GUI.msg = t; renderGuide(); };
+    if (!aiReady()) return say('TA #1 needs the server set up in Settings first.');
+    if (!aiOn()) return say('TA #1 is turned off (Settings > Grading).');
+    if (!e.sa.length) return say('This exam has no written questions to make a guide for.');
+    GUI.busy = true; say('TA #1 is writing the grading guide. This can take a minute...');
+    try {
+      const model = await ensureModel();
+      const questions = e.sa.map((q, i) => ({ n: i + 1, prompt: q.prompt || '', max: +q.max || 0, key: q.modelAnswer || q.key || '', rubric: q.rubric || '' }));
+      const context = [e.classContext, ...e.sa.map(q => q.context)].map(x => String(x || '').trim()).filter(Boolean).join('\n\n').slice(0, 60000);
+      await AI.bump();
+      const r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiGuide', model, title: e.title || '', course: e.course || '', questions, context });
+      if (!r.ok) throw new Error(r.error || 'the server returned an error');
+      GUI.draft = String(r.guide || ''); GUI.open = true;
+      GUI.msg = GUI.draft.trim() ? 'Guide written. Read it, change anything you like, then save.' : 'The server returned an empty guide.';
+    } catch (err) { GUI.msg = 'Could not make the guide: ' + taText(err.message); }
+    finally { GUI.busy = false; renderGuide(); }
   }
   function keyErr(err) { console.error(err); toast('Key: ' + err.message, 'bad'); }
 
@@ -1324,10 +1643,20 @@
     return '';
   }
 
+  // "Key on file: 20 MC, 3 written, guide loaded": what is stored with the exam, so scans grade with no re-upload
+  function keyOnFileText(e) {
+    const ks = e.keyScan && e.keyScan.sa || {};
+    const nMC = (e.mc || []).filter(q => q.answer).length;
+    const nW = (e.sa || []).filter(q => q.modelAnswer || q.key || q.rubric || (q.keyImgs || []).length || ks[q.id]).length;
+    const g = wordsOf(e.guide) ? 'guide loaded' : 'no guide', r = wordsOf(e.rules) ? ', teacher rules set' : '';
+    return nMC || nW || wordsOf(e.guide) ? `Key on file: ${nMC} MC, ${nW} written, ${g}${r}` : 'No key on file yet';
+  }
+  function renderKeyOnFile() { const b = $('#keyOnFile'); if (b && S.exam) { b.textContent = keyOnFileText(S.exam); b.classList.toggle('muted', !hasKey(S.exam)); } }
   function renderKeySummary(box) {
     box = box || $('#keySummary'); if (!box) return;
     box.innerHTML = '';
     const e = S.exam, ks = e.keyScan, lay = L();
+    renderKeyOnFile();
     renderHoldBar();
     if (KEYUI.load) box.appendChild(loadKeyPanel());
     if (e.keyHold) box.appendChild(holdPanel());
@@ -1369,7 +1698,7 @@
           el('figcaption', {}, `SA${i + 1} (${U.fmt(q.max)} pts)` + (k ? '' : ': not in the key; typed key only')));
       })));
     }
-    if ((ks.warnings || []).length) box.appendChild(el('ul', { class: 'warnlist small', id: 'keyWarnings' }, ks.warnings.map(w => el('li', {}, w))));
+    if ((ks.warnings || []).length) box.appendChild(el('ul', { class: 'warnlist small', id: 'keyWarnings' }, ks.warnings.map(w => el('li', {}, taText(w)))));
   }
 
   // one bar on every screen while a key waits for confirmation
@@ -1468,7 +1797,7 @@
     await saveExam(false);
     renderKeySummary(); renderQ();
     if (msg) toast(msg);
-    if (aiOn()) { enqueueMissing(); runQueue(); }
+    if (aiOn() && S.settings.autoTA) { enqueueMissing(); runQueue(); }
   }
 
   // called after pages are scanned while a key waits: look for the key paper (scans) or note that the proposal is out of date (auto)
@@ -1538,7 +1867,7 @@
       ai.models = r.models; await saveSettings();
     }
     const model = AI.modelOf(ai);
-    if (!model) throw new Error('No Gemini model available.');
+    if (!model) throw new Error('No TA #1 model available.');
     return model;
   }
   const confOf = (agree, tie, n) => !n ? 'none' : tie ? 'tie' : agree >= 0.8 ? 'high' : agree >= 0.6 ? 'medium' : 'low';
@@ -1573,7 +1902,7 @@
     for (let i = 0; i < e.sa.length; i++) {
       const q = e.sa[i], row = { qid: q.id, answer: '', rubric: '', confidence: '', note: '', status: 'pending', error: '', n: 0 };
       draft.sa.push(row);
-      if (!canAI || !model) { row.status = 'off'; row.error = canAI ? 'No AI model available.' : 'The server is not set up, so the AI cannot propose a key. Type the key in Setup or upload a key copy.'; continue; }
+      if (!canAI || !model) { row.status = 'off'; row.error = canAI ? 'No TA #1 model available.' : 'The server is not set up, so TA #1 cannot propose a key. Type the key in Setup or upload a key copy.'; continue; }
       const crops = [];
       for (const stu of ranked) {
         if (crops.length >= 4) break;
@@ -1583,14 +1912,14 @@
       row.n = crops.length;
       if (!crops.length) { row.status = 'error'; row.error = 'No scanned answer for this question.'; continue; }
       for (let attempt = 0; attempt < 4; attempt++) {
-        say(`Asking the AI for written question ${i + 1} of ${e.sa.length}...`);
+        say(`Asking TA #1 for written question ${i + 1} of ${e.sa.length}...`);
         await AI.pace(st.ai.rpm, () => false);
         await AI.bump();
         let r;
         try { r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiKey', model, prompt: q.prompt || '', maxPoints: +q.max || 0, typedKey: q.modelAnswer || q.key || '', context: ctxOf(q), images: crops.map(c => c.b64) }); }
         catch (err) { r = { ok: false, error: 'Network error: ' + err.message }; }
         if (!r.ok && r.rateLimited && !r.dailyQuota && attempt < 3) { const secs = Math.min(60, Math.max(2, +r.retryAfter || 10)); say(`Rate limited by Google, retrying in ${secs} s...`); await U.sleep(secs * 1000); AI.resetPace(); continue; }
-        if (!r.ok) { row.status = 'error'; row.error = r.error || 'AI error'; break; }
+        if (!r.ok) { row.status = 'error'; row.error = taText(r.error) || 'TA #1 error'; break; }
         row.status = 'ok'; row.answer = r.result.answer || ''; row.confidence = r.result.confidence || 'low'; row.note = r.result.note || '';
         row.rubric = (r.result.rubric || []).map(x => `${U.fmt(x.points)} pt${x.points === 1 ? '' : 's'} ${x.item}`).join('; ');
         break;
@@ -1618,7 +1947,7 @@
         }
       } else {
         const n = S.students.length;
-        card.appendChild(el('p', { class: 'small', id: 'keyHoldHelp' }, 'Scan the student papers (or use the papers already scanned). Multiple choice: the most common answer to each question becomes the proposed key, with the share of papers that agree. Written answers: the AI reads a few of the strongest answers and proposes a model answer and rubric. You confirm or edit everything before grading starts.'));
+        card.appendChild(el('p', { class: 'small', id: 'keyHoldHelp' }, 'Scan the student papers (or use the papers already scanned). Multiple choice: the most common answer to each question becomes the proposed key, with the share of papers that agree. Written answers: TA #1 reads a few of the strongest answers and proposes a model answer and rubric. You confirm or edit everything before grading starts.'));
         card.appendChild(el('div', { class: 'row wrap' },
           el('button', { class: 'btn primary', id: 'keyAutoBuild', disabled: n < AUTO_MIN, onclick: () => buildAutoKey().catch(keyErr) }, `Build the key from ${n} scanned paper(s)`),
           n < AUTO_MIN ? el('span', { class: 'small muted' }, `Needs at least ${AUTO_MIN} papers.`) : null,
@@ -1654,13 +1983,13 @@
       if (auto) {
         d.sa.forEach((r, i) => {
           const q = e.sa.find(x => x.id === r.qid);
-          const conf = r.status === 'ok' ? el('span', { class: 'badge ' + (r.confidence === 'high' ? '' : r.confidence === 'medium' ? 'mid' : 'bad'), 'data-conf': r.confidence }, 'AI confidence: ' + r.confidence) : el('span', { class: 'badge bad' }, r.status === 'off' ? 'no AI' : 'AI failed');
+          const conf = r.status === 'ok' ? el('span', { class: 'badge ' + (r.confidence === 'high' ? '' : r.confidence === 'medium' ? 'mid' : 'bad'), 'data-conf': r.confidence }, 'TA #1 confidence: ' + r.confidence) : el('span', { class: 'badge bad' }, r.status === 'off' ? 'no TA #1' : 'TA #1 failed');
           const ans = el('textarea', { rows: 3, 'data-key-sa': i + 1, 'aria-label': `Model answer for written question ${i + 1}` }); ans.value = r.answer;
           const rub = el('textarea', { rows: 2, 'data-key-rubric': i + 1, 'aria-label': `Rubric for written question ${i + 1}` }); rub.value = r.rubric;
           ans.oninput = () => { r.answer = ans.value; }; rub.oninput = () => { r.rubric = rub.value; };
           ans.onchange = rub.onchange = () => saveExam(false);
           card.appendChild(el('div', { class: 'keysa', 'data-sa': i + 1 }, el('div', { class: 'row wrap tight' }, el('strong', {}, `SA${i + 1} (${U.fmt(q.max)} pts)`), conf, r.n ? el('span', { class: 'small muted' }, `from ${r.n} answers`) : null),
-            r.error ? el('p', { class: 'small warntext' }, r.error) : null, r.note ? el('p', { class: 'small muted' }, r.note) : null,
+            r.error ? el('p', { class: 'small warntext' }, taText(r.error)) : null, r.note ? el('p', { class: 'small muted' }, taText(r.note)) : null,
             el('label', { class: 'small' }, 'Model answer', ans), el('label', { class: 'small' }, 'Rubric (points per element)', rub)));
         });
       } else {
@@ -1671,7 +2000,7 @@
         })));
       }
     }
-    if ((d.warnings || []).length) card.appendChild(el('ul', { class: 'warnlist small', id: 'keyDraftWarnings' }, d.warnings.map(w => el('li', {}, w))));
+    if ((d.warnings || []).length) card.appendChild(el('ul', { class: 'warnlist small', id: 'keyDraftWarnings' }, d.warnings.map(w => el('li', {}, taText(w)))));
     card.appendChild(el('div', { class: 'row wrap' }, confirm,
       auto ? el('button', { class: 'btn', id: 'keyRebuild', onclick: () => buildAutoKey().catch(keyErr) }, 'Build again') : null,
       el('button', { class: 'btn', id: 'keyDiscard', onclick: async () => { if (auto) { h.draft = null; await saveExam(false); renderKeySummary(); } else await disarmKey('Key paper discarded. The key did not change.'); } }, auto ? 'Discard proposal' : 'Discard'),
@@ -1758,7 +2087,7 @@
     let reopened = 0;
     for (const stu of S.students) { if (stu.status === 'approved') { markDraft(stu); reopened++; await saveStudent(stu); } }
     let n = 0;
-    if (regradeSA && aiOn()) {
+    if (regradeSA && aiOn() && S.settings.autoTA) {
       const pairs = [];
       S.students.forEach(stu => S.exam.sa.forEach(q => { if (!isTeacher(stu.sa && stu.sa[q.id]) && saPage(stu, q).scan) pairs.push([stu, q]); }));
       n = enqueue(pairs, true);
@@ -1766,7 +2095,7 @@
     }
     renderKeySummary();
     if (S.view === 'results') refreshDash();
-    toast(msg + (S.students.length ? `. Multiple choice regraded${n ? `; AI is regrading ${n} written answer(s)` : ''}${reopened ? `; ${reopened} approved student(s) set back to Draft` : ''}.` : '.'), 'good');
+    toast(msg + (S.students.length ? `. Multiple choice regraded${n ? `; TA #1 is regrading ${n} written answer(s)` : ''}${reopened ? `; ${reopened} approved student(s) set back to Draft` : ''}.` : '.'), 'good');
   }
 
   // ---------------- camera ----------------
@@ -1893,7 +2222,7 @@
     const render = async () => {
       const my = ++token;
       const frag = document.createDocumentFragment();
-      const studs = S.students.slice().sort((a, b) => a.key - b.key);
+      const studs = studsOrdered();
       let n = 0;
       // ID problems first
       for (const stu of studs) {
@@ -1947,13 +2276,47 @@
   }
 
   // ---------------- Grade (written answers): review and correct the automatic grades ----------------
-  const GS = { mode: 'question', q: 0, stu: 0, tool: 'pen', focus: null };
+  const GS = { mode: 'question', view: 'scroll', q: 0, stu: 0, pos: 0, tool: 'pen', focus: null, instr: {}, replaceMine: false, undo: new Map(), keysOn: false };
+  // the section of the grading guide for written question n (headings like "## Q3" or "## SA3"; a section runs to the next "#" or "##" heading)
+  function guideSection(n) {
+    const g = String((S.exam && S.exam.guide) || '');
+    if (!g.trim()) return '';
+    const re = /^#{1,4}[ \t]*(?:Q|SA|Question|Written question)[ \t]*0*(\d+)\b[^\n]*$/gim, marks = [];
+    let m; while ((m = re.exec(g))) marks.push({ n: +m[1], at: m.index, end: m.index + m[0].length });
+    const i = marks.findIndex(x => x.n === n);
+    if (i < 0) return '';
+    const rest = g.slice(marks[i].end), nx = rest.search(/^#{1,2}[ \t]/m);
+    return g.slice(marks[i].at, marks[i].end + (nx < 0 ? rest.length : nx)).trim();
+  }
+  // the grading guide with the teacher's rules on top: the rules have the highest priority
+  function guideFull() {
+    const e = S.exam, g = String((e && e.guide) || '').trim(), r = String((e && e.rules) || '').trim();
+    return [g, r ? '## Teacher rules\nThese rules have the highest priority. They override the guide and everything else.\n' + r : ''].filter(Boolean).join('\n\n');
+  }
+  const wordsOf = t => (String(t || '').match(/\S+/g) || []).length;
+
+  // the key for the TAs under a question: question text, model answer, rubric with points, the key box from the teacher's key copy, and the guide section
+  function keyBlock(q, qi) {
+    const e = S.exam, ks = e.keyScan && e.keyScan.sa && e.keyScan.sa[q.id];
+    const key = String(q.modelAnswer || q.key || '').trim(), rub = String(q.rubric || '').trim(), gs = guideSection(qi + 1);
+    const body = el('div', { class: 'keybody small' });
+    body.appendChild(el('div', {}, el('strong', {}, `SA${qi + 1} (${U.fmt(q.max)} pts): `), q.prompt || ''));
+    if (key) body.appendChild(el('div', { class: 'keyline' }, el('strong', {}, 'Model answer: '), key));
+    if (rub) body.appendChild(el('div', { class: 'keyline' }, el('strong', {}, 'Rubric (points): '), rub));
+    if (ks && ks.b64) body.appendChild(el('img', { class: 'keyimg', alt: 'Key box from the answer key copy', src: 'data:image/jpeg;base64,' + ks.b64 }));
+    if (gs) body.appendChild(el('div', { class: 'keyline' }, el('strong', {}, 'From the grading guide: '), el('div', { class: 'guidetext' }, gs)));
+    if (!key && !rub && !(ks && ks.b64) && !gs) body.appendChild(el('div', { class: 'muted' }, 'No key text yet for this question. Upload the answer key or a grading guide on Scan, or type the key in Setup.'));
+    return el('details', { class: 'card keyfor', open: true, 'data-sa': qi + 1 }, el('summary', {}, 'Key for graders'), body);
+  }
+
   async function viewGrade(v) {
     const e = S.exam;
     v.appendChild(el('h2', {}, 'Written answers'));
     if (!e.sa.length) { v.appendChild(el('div', { class: 'card' }, 'This exam has no written-response questions.')); return; }
-    const studs = S.students.slice().sort((a, b) => a.key - b.key);
+    const studs = studsOrdered();
     if (!studs.length) { v.appendChild(el('div', { class: 'card' }, 'Scan some exams first.')); return; }
+    GS.q = Math.min(Math.max(0, GS.q), e.sa.length - 1); GS.stu = Math.min(Math.max(0, GS.stu), studs.length - 1); GS.pos = Math.min(Math.max(0, GS.pos), studs.length - 1);
+    const single = () => GS.view === 'single';
     const modeSel = el('select', { id: 'gradeMode' }, el('option', { value: 'question', selected: GS.mode === 'question' }, 'By question'), el('option', { value: 'student', selected: GS.mode === 'student' }, 'By student'));
     const pick = el('select', { id: 'gradePick' });
     const fill = () => {
@@ -1962,22 +2325,64 @@
       else studs.forEach((s, i) => { const g = gradeOf(s); pick.appendChild(el('option', { value: i, selected: i === GS.stu }, `Student ${i + 1} ${g.id} ${g.name}`)); });
     };
     fill();
-    const tools = el('div', { class: 'row wrap tools', id: 'inkTools' },
-      ['pen', 'check', 'cross'].map(t => el('button', { class: 'btn toolbtn' + (GS.tool === t ? ' primary' : ''), 'data-tool': t, onclick: ev => { GS.tool = t; $$('.toolbtn').forEach(b => b.classList.toggle('primary', b.dataset.tool === t)); } }, { pen: 'Pen', check: 'Check stamp', cross: 'Cross stamp' }[t])));
-    v.appendChild(el('div', { class: 'card row wrap stickybar' }, field('Mode', modeSel), field(GS.mode === 'question' ? 'Question' : 'Student', pick), tools, GS.mode === 'student' ? el('button', { class: 'btn', id: 'btnGradeStuPdf', onclick: () => exportStudent(studs[GS.stu || 0]) }, "Download this student's PDF") : null, el('span', { id: 'saveState', class: 'muted small' }, 'Autosave on')));
+    const tools = [];
+    const viewBtn = (id, label, val) => el('button', { class: 'btn small' + (GS.view === val ? ' primary' : ''), id, 'data-view': val, onclick: () => { GS.view = val; go('grade'); } }, label);
+    const viewToggle = el('div', { class: 'row tight seg', id: 'gradeView', role: 'group', 'aria-label': 'Grading view' }, viewBtn('btnViewScroll', 'All students (scroll)', 'scroll'), viewBtn('btnViewOne', 'One paper at a time', 'single'));
+    const idx = () => GS.mode === 'student' ? GS.stu : GS.pos;
+    const stepTo = k => {
+      if (k < 0) return;
+      if (k >= studs.length) {   // by question: the next question starts again at the first paper
+        if (GS.mode === 'question' && GS.q < e.sa.length - 1) { GS.q++; GS.pos = 0; fill(); renderList(true); }
+        return;
+      }
+      if (GS.mode === 'student') { GS.stu = k; fill(); } else GS.pos = k;
+      renderList(true);
+    };
+    const atEnd = () => idx() >= studs.length - 1 && !(GS.mode === 'question' && GS.q < e.sa.length - 1);
+    const prevBtn = el('button', { class: 'btn small', id: 'btnPrev', onclick: () => stepTo(idx() - 1) }, 'Previous');
+    const nextBtn = el('button', { class: 'btn small primary', id: 'btnNext', onclick: () => stepTo(idx() + 1) }, 'Next');
+    const counter = el('span', { class: 'small', id: 'gradeCount', 'aria-live': 'polite' }, '');
+    const navBox = single() ? el('div', { class: 'row tight', id: 'gradeNav' }, prevBtn, counter, nextBtn) : null;
+    const syncNav = () => {
+      if (!navBox) return;
+      counter.textContent = `${idx() + 1} of ${studs.length}`;
+      prevBtn.disabled = idx() <= 0; nextBtn.disabled = atEnd();
+    };
+    v.appendChild(el('div', { class: 'card row wrap stickybar' }, field('Mode', modeSel), field(GS.mode === 'question' ? 'Question' : 'Student', pick), viewToggle, navBox,
+      GS.mode === 'student' ? el('button', { class: 'btn', id: 'btnGradeStuPdf', onclick: () => exportStudent(studs[GS.stu || 0]) }, "Download this student's PDF") : null, el('span', { id: 'saveState', class: 'muted small' }, 'Autosave on')));
     const aiBox = el('div', { id: 'aiBox' }); v.appendChild(aiBox);
     const list = el('div', { id: 'gradeList' }); v.appendChild(list);
     modeSel.onchange = () => { GS.mode = modeSel.value; go('grade'); };
-    pick.onchange = () => { if (GS.mode === 'question') GS.q = +pick.value; else GS.stu = +pick.value; renderList(); };
+    pick.onchange = () => { if (GS.mode === 'question') { GS.q = +pick.value; GS.pos = 0; } else GS.stu = +pick.value; renderList(single()); };
+    // arrow keys step through the papers (left = previous, right = next) when not typing
+    GS.keyHandler && document.removeEventListener('keydown', GS.keyHandler);
+    GS.keyHandler = ev => {
+      if (S.view !== 'grade' || !single() || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+      const t = ev.target, tag = t && t.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+      if (ev.key === 'ArrowRight') { ev.preventDefault(); if (!nextBtn.disabled) nextBtn.click(); }
+      else if (ev.key === 'ArrowLeft') { ev.preventDefault(); if (!prevBtn.disabled) prevBtn.click(); }
+    };
+    document.addEventListener('keydown', GS.keyHandler);
     let token = 0;
-    const renderList = async () => {
+    const renderList = async (top) => {
       const my = ++token;
+      if (GS.focus && single()) {   // opened from Results: show that paper
+        const k = studs.findIndex(s => s.id === GS.focus.stu);
+        if (k >= 0) { if (GS.mode === 'student') { GS.stu = k; fill(); } else GS.pos = k; }
+      }
       list.innerHTML = '';
       aiBox.innerHTML = '';
       aiBox.appendChild(gradeInfoBar(studs));
-      const pairs = GS.mode === 'question' ? studs.map(s => [s, e.sa[GS.q]]) : e.sa.map(q => [studs[GS.stu], q]);
+      syncNav();
+      let pairs;
+      if (GS.mode === 'question') {
+        const q = e.sa[GS.q];
+        list.appendChild(keyBlock(q, GS.q));
+        pairs = single() ? [[studs[GS.pos], q]] : studs.map(s => [s, q]);
+      } else pairs = e.sa.map(q => [studs[GS.stu], q]);
       for (const [stu, q] of pairs) {
-        const item = await gradeItem(stu, q, studs);
+        const item = await gradeItem(stu, q, studs, { withKey: GS.mode === 'student' });
         if (my !== token) return;
         list.appendChild(item);
       }
@@ -1985,27 +2390,72 @@
         const f = list.querySelector(`.gradeitem[data-stu="${GS.focus.stu}"][data-sa="${GS.focus.sa}"]`);
         GS.focus = null;
         if (f) { f.classList.add('focus'); f.scrollIntoView({ block: 'center' }); }
-      }
+      } else if (top) window.scrollTo({ top: 0 });
     };
     await renderList();
   }
 
+  // press-the-button start of TA #1 (it never starts by itself unless Settings > Grading says so)
+  function startTA(say) {
+    const m = t => { if (say) say.textContent = t; else toast(t); };
+    if (!aiReady()) { m('TA #1 needs the server set up in Settings.'); return; }
+    if (!aiOn()) { m('TA #1 is turned off. Turn it on in Settings > Grading.'); return; }
+    if (keyHoldOn()) { m('Confirm the key first (Scan > Answer key).'); return; }
+    const n = enqueueMissing();
+    if (n) m(`${n} written answer(s) sent to TA #1.`);
+    else if (Q.jobs.length) m('TA #1 is already working on the queue.');
+    else m('Nothing to grade: every written answer already has a grade.');
+  }
+  function taWaiting() {   // written answers with a scanned page and no grade yet (pages are looked up once per student)
+    const lay = L(); let n = 0;
+    S.students.forEach(s => {
+      const pages = Grade.pagesOf(s, S.scans).pages;
+      S.exam.sa.forEach(q => {
+        const g = s.sa && s.sa[q.id], lq = lay.sa.find(x => x.qid === q.id);
+        if (g && ((g.pts !== null && g.pts !== undefined && g.pts !== '') || g.flag === 'error')) return;
+        if (lq && pages[lq.page]) n++;
+      });
+    });
+    return n;
+  }
+
   function gradeInfoBar(studs) {
     const box = el('div', { class: 'card aibar small', id: 'aiBar' });
-    if (!aiOn()) {
-      box.appendChild(el('p', {}, aiReady() ? 'Automatic AI grading is off (Settings > AI grading). Grade the written answers here.' : 'Written answers are graded by AI automatically once the Apps Script server and AI grading are set up in Settings. Until then, grade them here.'));
-      return box;
-    }
-    box.appendChild(el('p', {}, 'Written answers are graded automatically by AI as drafts (marks and points in red). Change anything you like: your changes mark the item as teacher-graded. Flagged items are listed under Results > Needs attention.'));
-    if (GS.mode === 'question') {
+    const say = el('span', { class: 'small', id: 'taMsg', role: 'status' });
+    box.appendChild(el('p', {}, !aiReady() ? 'TA #1 needs the Apps Script server set up in Settings. Until then, grade the written answers here.'
+      : 'TA #1 does not start by itself. Press the button and it grades the written answers that have no grade yet, as drafts in red. Change anything you like: your changes mark the item as teacher-graded. Flagged items are listed under Results > Needs attention.'));
+    box.appendChild(el('div', { class: 'row wrap' }, el('button', { class: 'btn primary', id: 'btnGradeTA', onclick: () => startTA(say) }, 'Grade written answers with TA #1'),
+      el('span', { class: 'muted' }, `${taWaiting()} written answer(s) have no grade yet`), say));
+    if (GS.mode === 'question' && aiReady()) {
       const q = S.exam.sa[GS.q];
-      box.appendChild(el('div', { class: 'row wrap' }, el('button', { class: 'btn small', id: 'btnAiRerunQ', onclick: () => {
-        if (!confirm(`Re-run AI on SA${GS.q + 1} for all students? Teacher grades on this question are replaced.`)) return;
-        const n = enqueue(studs.filter(s => saPage(s, q).scan).map(s => [s, q]), true); runQueue(); toast(`${n} answer(s) queued for AI`);
-        go('grade');
-      } }, 'Re-run AI on this question (all students)')));
+      const note = el('input', { class: 'instr', id: 'taNoteQ', placeholder: 'Tell TA #1 what to change or look for', maxlength: 2000, 'aria-label': 'Tell TA #1 what to change or look for' });
+      note.value = GS.instr['q:' + q.id] || '';
+      note.oninput = () => { GS.instr['q:' + q.id] = note.value; };
+      const rep = el('input', { type: 'checkbox', id: 'taReplaceMine', checked: GS.replaceMine });
+      rep.onchange = () => { GS.replaceMine = rep.checked; };
+      const msg = el('span', { class: 'small', id: 'taRerunMsg', role: 'status' });
+      box.appendChild(el('div', { class: 'rerunbox' },
+        el('div', { class: 'row wrap' }, note),
+        el('div', { class: 'row wrap' },
+          el('button', { class: 'btn small', id: 'btnAiRerunQ', onclick: () => {
+            if (!aiOn()) { msg.textContent = 'TA #1 is turned off (Settings > Grading).'; return; }
+            const targets = studs.filter(s => saPage(s, q).scan);
+            const use = rep.checked ? targets : targets.filter(s => !isTeacher(s.sa && s.sa[q.id]));
+            const kept = targets.length - use.length;
+            const n = enqueue(use.map(s => [s, q]), true, note.value);
+            runQueue();
+            msg.textContent = `${n} answer(s) sent to TA #1` + (kept ? `; ${kept} of your own grades kept` : '') + '.';
+          } }, 'Re-run TA #1 on this question (all students)'),
+          el('label', { class: 'small' }, rep, ' also replace my grades'), msg)));
     }
     return box;
+  }
+
+  // squared distance helpers for the eraser
+  function segDist(p, a, b) {
+    const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+    let t = l2 ? ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+    return Math.hypot(p[0] - (a[0] + t * dx), p[1] - (a[1] + t * dy));
   }
 
   async function gradeItem(stu, q, studs, opts = {}) {
@@ -2017,11 +2467,12 @@
     const card = el('div', { class: 'card gradeitem', 'data-stu': stu.id, 'data-sa': qi + 1 });
     const badges = el('span', { class: 'row tight wrap badges' });
     card.appendChild(el('div', { class: 'row between wrap' }, el('strong', {}, `Student ${studs.indexOf(stu) + 1} ${g0.id ? '(' + g0.id + ')' : ''} ${g0.name || ''} - SA${qi + 1}`), el('span', { class: 'row tight wrap' }, badges, el('span', { class: 'ptsnow muted' }, ''))));
+    if (opts.withKey) card.appendChild(keyBlock(q, qi));
     if (!scan) { card.appendChild(el('p', { class: 'warntext' }, `Page ${lq.page} has not been scanned for this student.`)); return card; }
     const im = await imgOf(scan);
     const PX = Layout.PX, R = lq.region;
     const cv = CV.canvasOf(Math.round(R.w * PX), Math.round(R.h * PX));
-    cv.className = 'inkcanvas';
+    cv.className = 'inkcanvas' + (GS.tool === 'erase' ? ' erasing' : '');
     card.appendChild(cv);
     stu.sa = stu.sa || {}; stu.ink = stu.ink || {};
     const sa = stu.sa[q.id] = stu.sa[q.id] || { pts: null, comments: [], note: '' };
@@ -2029,11 +2480,12 @@
       badges.innerHTML = '';
       const r = gradeOf(stu).sa[q.id];
       const queued = Q.jobs.some(j => j.stu === stu.id && j.q === q.id);
-      if (queued) badges.appendChild(el('span', { class: 'badge mid srcbadge', 'data-src': 'queued' }, 'Queued for AI'));
-      if (r.pts === null) badges.appendChild(el('span', { class: 'badge bad srcbadge', 'data-src': 'none' }, r.flag === 'error' ? 'AI failed: needs grading' : 'Needs grading'));
-      else badges.appendChild(el('span', { class: 'badge srcbadge' + (r.source === 'ai' ? ' ai' : ''), 'data-src': r.source }, r.source === 'ai' ? 'AI' : 'Teacher'));
+      if (queued) badges.appendChild(el('span', { class: 'badge mid srcbadge', 'data-src': 'queued' }, 'Queued for TA #1'));
+      if (r.pts === null) badges.appendChild(el('span', { class: 'badge bad srcbadge', 'data-src': 'none' }, r.flag === 'error' ? 'TA #1 failed: needs grading' : 'Needs grading'));
+      else badges.appendChild(el('span', { class: 'badge srcbadge' + (r.source === 'ai' ? ' ai' : ''), 'data-src': r.source }, r.source === 'ai' ? 'TA #1' : 'Teacher'));
       if (r.flag === 'low') badges.appendChild(el('span', { class: 'badge bad flagbadge' }, 'Low confidence'));
       if (r.flag === 'illegible') badges.appendChild(el('span', { class: 'badge bad flagbadge' }, 'Illegible or blank'));
+      if (r.aiRes && r.aiRes.verdict === 'blank' && r.source === 'ai') badges.appendChild(el('span', { class: 'badge flagbadge' }, 'Blank'));
     };
     const redraw = async () => {
       const full = CV.canvasOf(Layout.RW, Layout.RH);
@@ -2045,17 +2497,52 @@
     };
     // every teacher action: teacher-edited, back to Draft if approved
     const save = async () => { teacherEdit(stu, q.id); await saveStudent(stu); markSaved(); await redraw(); refreshDash(); };
+    const inkOf = page => (stu.ink[page] = stu.ink[page] || []);
+    // undo history of this answer (kept in memory while the page is open): added items are removed again, removed items come back
+    const ukey = stu.id + ':' + q.id;
+    const stack = () => { let s = GS.undo.get(ukey); if (!s) GS.undo.set(ukey, s = []); return s; };
+    const pushUndo = a => { const s = stack(); s.push(a); if (s.length > 60) s.shift(); };
+    const takeOut = items => { items.forEach(k => { const ink = inkOf(lq.page), i = ink.indexOf(k); if (i >= 0) ink.splice(i, 1); }); };
     // pen input
     let cur = null;
     const toPage = ev => {
       const r = cv.getBoundingClientRect();
       return [R.x * PX + (ev.clientX - r.left) / r.width * cv.width, R.y * PX + (ev.clientY - r.top) / r.height * cv.height];
     };
+    // what is under a point (page px): a stamp or its text, a pen stroke, or the written comment
+    const hitTest = p => {
+      let best = null, bd = 1e9;
+      const consider = (what, d) => { if (d < bd) { bd = d; best = what; } };
+      for (const k of inkOf(lq.page)) {
+        if (k.q !== q.id) continue;
+        if (k.type === 'check' || k.type === 'cross') {
+          const d = Math.hypot(p[0] - (k.x - 2.4 * PX), p[1] - (k.y - 0.5 * PX)) / PX;
+          if (d <= 6) consider({ item: k }, d);
+          if (k.text) { const x1 = k.x - 3 * PX, x0 = x1 - (k.tw || 60 * PX) - PX, y0 = k.y - 5 * PX, y1 = k.y + 13 * PX; if (p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) consider({ item: k }, 0.5); }
+        } else if (k.pts && k.pts.length) {
+          let d = 1e9;
+          if (k.pts.length === 1) d = Math.hypot(p[0] - k.pts[0][0], p[1] - k.pts[0][1]);
+          for (let i = 1; i < k.pts.length; i++) d = Math.min(d, segDist(p, k.pts[i - 1], k.pts[i]));
+          if (d / PX <= 3) consider({ item: k }, d / PX + 1);
+        }
+      }
+      if (!best && (sa.comments.length || sa.note) && lq.comment) {
+        const c = lq.comment;
+        if (p[0] >= (c.x - 1) * PX && p[0] <= (c.x + c.w + 1) * PX && p[1] >= (c.y - 1) * PX && p[1] <= (c.y + Math.max(c.h, 9) + 1) * PX) best = { text: true };
+      }
+      return best;
+    };
+    const erase = async p => {
+      const hit = hitTest(p);
+      if (!hit) return;
+      if (hit.item) { takeOut([hit.item]); pushUndo({ rem: [{ page: lq.page, k: hit.item }] }); }
+      else { pushUndo({ text: { comments: sa.comments.slice(), note: sa.note || '' } }); sa.comments = []; sa.note = ''; drawChips(); note.value = ''; }
+      await save();
+    };
     cv.addEventListener('pointerdown', ev => {
       ev.preventDefault();
       const p = toPage(ev);
-      const ink = stu.ink[lq.page] = stu.ink[lq.page] || [];
-      if (GS.tool === 'check' || GS.tool === 'cross') { ink.push({ id: uid('k'), type: GS.tool, x: p[0], y: p[1], q: q.id }); save(); return; }
+      if (GS.tool === 'erase') { erase(p); return; }
       cv.setPointerCapture(ev.pointerId);
       cur = { id: uid('k'), type: 'pen', pts: [p], w: 3, q: q.id };
     });
@@ -2068,9 +2555,57 @@
       ctx.strokeStyle = Annot.INK; ctx.lineWidth = 3; ctx.lineCap = 'round';
       ctx.beginPath(); ctx.moveTo(lp[0] - R.x * PX, lp[1] - R.y * PX); ctx.lineTo(p[0] - R.x * PX, p[1] - R.y * PX); ctx.stroke();
     });
-    const end = () => { if (!cur) return; const ink = stu.ink[lq.page] = stu.ink[lq.page] || []; if (cur.pts.length) ink.push({ ...cur, pts: cur.pts.map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]) }); cur = null; save(); };
+    const end = () => { if (!cur) return; if (cur.pts.length) { const it = { ...cur, pts: cur.pts.map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]) }; inkOf(lq.page).push(it); pushUndo({ add: [it.id] }); } cur = null; save(); };
     cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
     cv.style.touchAction = 'none';
+    // check / cross stamp at the top right inside the answer box (one per answer: a new one replaces the old one)
+    const addStamp = async (kind, text) => {
+      const b = lq.box, ink = inkOf(lq.page);
+      const old = ink.filter(k => k.q === q.id && k.slot === 'tr');
+      old.forEach(k => ink.splice(ink.indexOf(k), 1));
+      const at = stampAnchor(lq);
+      const it = { id: uid('k'), type: kind, x: at.x, y: at.y, q: q.id, slot: 'tr' };
+      if (kind === 'cross' && String(text || '').trim()) { it.text = String(text).trim().slice(0, 80); it.tw = Math.min(b.w * 0.55, 110) * PX; }
+      ink.push(it);
+      pushUndo({ add: [it.id], rem: old.map(k => ({ page: lq.page, k })) });
+      await save();
+    };
+    const undo = async () => {
+      const a = stack().pop();
+      if (!a) {   // nothing recorded in this session: take back the last ink item of this answer
+        const ink = inkOf(lq.page);
+        for (let i = ink.length - 1; i >= 0; i--) if (ink[i].q === q.id) { ink.splice(i, 1); break; }
+        await save(); return;
+      }
+      (a.add || []).forEach(id => { const ink = inkOf(lq.page), i = ink.findIndex(k => k.id === id); if (i >= 0) ink.splice(i, 1); });
+      (a.rem || []).forEach(r => inkOf(r.page).push(r.k));
+      if (a.text) { sa.comments = a.text.comments; sa.note = a.text.note; drawChips(); note.value = sa.note; }
+      await save();
+    };
+    // tools row: Check, Cross, Pen, Eraser, Undo, Clear ink (no pop-ups)
+    const crossIn = el('input', { class: 'crosstext', placeholder: 'What was wrong (a word or two)', maxlength: 80, 'aria-label': 'What was wrong' });
+    const crossBox = el('div', { class: 'row wrap crossbox hidden' }, crossIn,
+      el('button', { class: 'btn small primary crossadd', onclick: async () => { const t = crossIn.value; crossIn.value = ''; crossBox.classList.add('hidden'); await addStamp('cross', t); } }, 'Add cross'),
+      el('button', { class: 'btn small', onclick: () => { crossIn.value = ''; crossBox.classList.add('hidden'); } }, 'Cancel'));
+    crossIn.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); crossBox.querySelector('.crossadd').click(); } else if (ev.key === 'Escape') crossBox.querySelector('.crossadd').nextSibling.click(); };
+    const setTool = t => {
+      GS.tool = t;
+      $$('.toolbtn').forEach(b => b.classList.toggle('primary', b.dataset.tool === GS.tool));
+      $$('.inkcanvas').forEach(c => c.classList.toggle('erasing', GS.tool === 'erase'));
+    };
+    const tb = (t, label, fn) => el('button', { class: 'btn small toolbtn' + (GS.tool === t ? ' primary' : ''), 'data-tool': t, onclick: fn }, label);
+    const inkRow = el('div', { class: 'row wrap inkrow' },
+      el('button', { class: 'btn small stampbtn', 'data-stamp': 'check', title: 'Check mark at the top right of the answer box', onclick: () => addStamp('check') }, 'Check'),
+      el('button', { class: 'btn small stampbtn', 'data-stamp': 'cross', title: 'Cross at the top right of the answer box, with a word or two of what was wrong', onclick: () => { crossBox.classList.remove('hidden'); crossIn.focus(); } }, 'Cross'),
+      tb('pen', 'Pen', () => setTool('pen')),
+      tb('erase', 'Eraser', () => setTool('erase')),
+      el('button', { class: 'btn small', 'data-act': 'undo', onclick: undo }, 'Undo'),
+      el('button', { class: 'btn small', 'data-act': 'clear', onclick: async () => {
+        const mine = inkOf(lq.page).filter(k => k.q === q.id);
+        if (!mine.length) return;
+        takeOut(mine); pushUndo({ rem: mine.map(k => ({ page: lq.page, k })) });
+        await save();
+      } }, 'Clear ink'));
     // points
     const ptsRow = el('div', { class: 'row wrap ptsrow' });
     const steps = [];
@@ -2097,28 +2632,37 @@
     const note = el('input', { class: 'note', placeholder: 'Typed comment written on the page' });
     note.value = sa.note || '';
     let nt; note.oninput = () => { sa.note = note.value; clearTimeout(nt); nt = setTimeout(save, 400); };
-    const inkTools = el('div', { class: 'row wrap' },
-      el('button', { class: 'btn small', onclick: async () => { const ink = stu.ink[lq.page] || []; for (let i = ink.length - 1; i >= 0; i--) if (ink[i].q === q.id) { ink.splice(i, 1); break; } await save(); } }, 'Undo ink'),
-      el('button', { class: 'btn small', onclick: async () => { if (!confirm('Clear all ink on this answer?')) return; stu.ink[lq.page] = (stu.ink[lq.page] || []).filter(k => k.q !== q.id); await save(); } }, 'Clear ink'),
-      aiReady() ? el('button', { class: 'btn small airerun', onclick: async () => {
-        enqueue([[stu, q]], true); await runQueue(); drawBadges(); toast('Queued for AI');
-      } }, 'Re-run AI on this question') : null);
+    // re-run TA #1 on this answer, with a box to tell it what to change or look for
+    const ikey = 's:' + stu.id + ':' + q.id;
+    const instr = el('input', { class: 'instr', placeholder: 'Tell TA #1 what to change or look for', maxlength: 2000, 'aria-label': 'Tell TA #1 what to change or look for' });
+    instr.value = GS.instr[ikey] || '';
+    instr.oninput = () => { GS.instr[ikey] = instr.value; };
+    const rmsg = el('span', { class: 'small rerunmsg', role: 'status' });
+    const rerun = aiReady() ? el('div', { class: 'rerunbox' },
+      el('div', { class: 'row wrap' }, instr),
+      el('div', { class: 'row wrap' }, el('button', { class: 'btn small airerun', onclick: async () => {
+        if (!aiOn()) { rmsg.textContent = 'TA #1 is turned off (Settings > Grading).'; return; }
+        enqueue([[stu, q]], true, instr.value); rmsg.textContent = 'Sent to TA #1.'; await runQueue(); drawBadges();
+      } }, 'Re-run TA #1 on this answer'), rmsg)) : null;
     if (sa.source === 'ai' && sa.aiRes) {
-      const a = sa.aiRes;
+      const a = sa.aiRes, fb = a.feedback || a.comment || '';
       card.appendChild(el('div', { class: 'aipanel small', 'data-conf': a.confidence },
-        el('div', {}, el('strong', {}, `AI draft: ${U.fmt(sa.pts)} / ${U.fmt(q.max)}`), ` (${a.legible === false ? 'illegible or blank' : a.confidence + ' confidence'}${a.model ? ', ' + a.model : ''})`),
-        (a.rubricItems || []).length ? el('ul', { class: 'rubriclist' }, a.rubricItems.map(r => el('li', {}, `${r.item}: ${U.fmt(r.earned)} / ${U.fmt(r.max)}`))) : null));
+        el('div', {}, el('strong', {}, `TA #1 draft: ${U.fmt(sa.pts)} / ${U.fmt(q.max)}`), ` (${a.verdict === 'blank' ? 'blank' : a.legible === false ? 'illegible or blank' : (a.confidence || 'medium') + ' confidence'})`),
+        fb ? el('div', { class: 'aifeedback' }, fb) : null,
+        (a.rubricItems || []).length ? el('ul', { class: 'rubriclist' }, a.rubricItems.map(r => el('li', {}, `${r.item}: ${U.fmt(r.earned)} / ${U.fmt(r.max)}` + (r.note ? ' (' + r.note + ')' : '')))) : null));
     }
+    card.appendChild(inkRow);
+    card.appendChild(crossBox);
     card.appendChild(el('div', { class: 'label small muted' }, 'Points'));
     card.appendChild(ptsRow);
     card.appendChild(chips);
     card.appendChild(note);
-    card.appendChild(inkTools);
+    if (rerun) card.appendChild(rerun);
     await redraw();
     return card;
   }
 
-  // ---------------- Automatic AI grading queue (Gemini through the Apps Script server) ----------------
+  // ---------------- TA #1 queue (written answers, through the Apps Script server) ----------------
   // Runs in the background across views; its job list is stored so it resumes after a reload.
   const Q = { examId: null, jobs: [], total: 0, done: 0, running: false, pause: false, msg: '', blocked: '', finished: '' };
   function cloudOk() { const st = S.settings; return !!(st.cloudUrl && Auth.ready(st)); }   // server address plus a sign-in (or, before the server is switched to sign-in, the shared token)
@@ -2167,14 +2711,18 @@
     if (Q.jobs.length) runQueue();
   }
   function persistQ() { if (Q.examId) return DB.setKV('aiq:' + Q.examId, { jobs: Q.jobs, total: Q.total, done: Q.done }); }
-  function enqueue(pairs, force) {
+  // instr: what the teacher typed for this re-run (what to change, look for, grade as); sent as `instructions`
+  function enqueue(pairs, force, instr) {
     if (!S.exam || Q.examId !== S.exam.id) return 0;
     let n = 0;
+    const ins = String(instr || '').trim().slice(0, 2000);
     if (!Q.jobs.length) { Q.total = 0; Q.done = 0; }
     for (const [stu, q] of pairs) {
       const ex = Q.jobs.find(j => j.stu === stu.id && j.q === q.id);
-      if (ex) { if (force) ex.force = true; continue; }
-      Q.jobs.push({ stu: stu.id, q: q.id, force: !!force, n: 0 }); n++;
+      if (ex) { if (force) ex.force = true; if (ins) ex.instr = ins; continue; }
+      const job = { stu: stu.id, q: q.id, force: !!force, n: 0 };
+      if (ins) job.instr = ins;
+      Q.jobs.push(job); n++;
     }
     Q.total += n; Q.finished = '';
     persistQ(); renderQ();
@@ -2207,15 +2755,15 @@
         el('button', { class: 'btn small', id: 'aiqHide', onclick: () => { Q.finished = ''; renderQ(); } }, 'Hide')));
       return;
     }
-    const why = keyHoldOn() ? 'paused until the key is confirmed' : !aiOn() ? 'paused: AI grading is off or the server is not set up (Settings)' : Q.blocked ? Q.blocked : Q.pause ? 'paused' : Q.msg;
+    const why = keyHoldOn() ? 'paused until the key is confirmed' : !aiOn() ? 'paused: TA #1 is off or the server is not set up (Settings)' : Q.blocked ? taText(Q.blocked) : Q.pause ? 'paused' : taText(Q.msg);
     box.appendChild(el('div', { class: 'aiqrow' },
-      el('span', { id: 'aiqText' }, `AI grading written answers: ${Q.done} of ${Q.total}`),
+      el('span', { id: 'aiqText' }, `TA #1 grading written answers: ${Q.done} of ${Q.total}`),
       el('progress', { id: 'aiqProg', max: Math.max(1, Q.total), value: Q.done }),
       el('span', { class: 'small aiqmsg', id: 'aiqMsg' }, why || ''),
       (Q.pause || Q.blocked) ? el('button', { class: 'btn small', id: 'aiqResume', onclick: () => { Q.pause = false; Q.blocked = ''; renderQ(); runQueue(); } }, 'Resume')
         : el('button', { class: 'btn small', id: 'aiqPause', onclick: () => { Q.pause = true; Q.msg = 'Pausing after the current answer...'; renderQ(); } }, 'Pause')));
   }
-  const setQ = t => { Q.msg = t; const m = $('#aiqMsg'); if (m && !Q.blocked && !Q.pause) m.textContent = t; };
+  const setQ = t => { Q.msg = taText(t); const m = $('#aiqMsg'); if (m && !Q.blocked && !Q.pause) m.textContent = t; };
 
   async function runQueue() {
     if (Q.running || !Q.jobs.length || !aiOn() || Q.pause || Q.blocked || keyHoldOn()) { renderQ(); return; }
@@ -2231,7 +2779,7 @@
         ai.models = r.models; await saveSettings();
       }
       const model = AI.modelOf(ai);
-      if (!model) { Q.blocked = 'No Gemini model available.'; return; }
+      if (!model) { Q.blocked = 'No TA #1 model available.'; return; }
       const cap = () => Math.max(1, +ai.dailyCap || AI.DEFAULTS.dailyCap);
       let warned = false;
       const retries = new Map();
@@ -2242,7 +2790,7 @@
         if (!stu || !q || !saPage(stu, q).scan || (!job.force && !needsAI(stu, q))) { skip(); continue; }
         const used = await AI.today();
         if (used >= cap()) { Q.blocked = `Daily limit reached (${used} of ${cap()} requests today). Raise it in Settings or resume tomorrow.`; break; }
-        if (used >= cap() - AI.WARN_MARGIN && !warned) { warned = true; toast(`AI requests today: ${used} of ${cap()}. Close to the daily limit.`, 'bad'); }
+        if (used >= cap() - AI.WARN_MARGIN && !warned) { warned = true; toast(`TA #1 requests today: ${used} of ${cap()}. Close to the daily limit.`, 'bad'); }
         const ok = await AI.pace(ai.rpm, () => Q.pause || !aiOn(), w => setQ(`waiting ${Math.ceil(w / 1000)} s (pacing)`));
         if (!ok) break;
         setQ(`asking ${model}...`);
@@ -2255,18 +2803,19 @@
         try {
           r = await AI.post(st.cloudUrl, st.cloudToken, {
             action: 'aiGrade', model, prompt: q.prompt || '', maxPoints: +q.max || 0, answerKey: q.modelAnswer || q.key || '', rubric: q.rubric || '', context: ctxOf(q),
-            presetComments: presetsOf(q), examples: [], imageB64: crop.b64, keyImageB64: keyImg ? keyImg.b64 : undefined
+            presetComments: presetsOf(q), examples: [], imageB64: crop.b64, keyImageB64: keyImg ? keyImg.b64 : undefined,
+            guide: guideFull() || undefined, instructions: job.instr || undefined, policy: policyOf()
           });
         } catch (err) { r = { ok: false, error: 'Network error: ' + err.message }; }
         finally { Q.inflight = false; }
         if (!S.exam || S.exam.id !== examId) break;
         if (!r.ok && r.rateLimited) {
-          if (r.dailyQuota) { Q.blocked = 'Google reports the daily free quota is used up. Resume tomorrow.'; break; }
+          if (r.dailyQuota) { Q.blocked = 'The daily free quota is used up. Resume tomorrow.'; break; }
           retries.set(job, (retries.get(job) || 0) + 1);
           if (retries.get(job) > 4) { Q.blocked = 'Still rate limited after several pauses.'; break; }
           const secs = Math.min(120, Math.max(2, +r.retryAfter || 30));
           const until = Date.now() + secs * 1000;
-          while (Date.now() < until && !Q.pause) { setQ(`rate limited by Google, resuming in ${Math.ceil((until - Date.now()) / 1000)} s`); await U.sleep(250); }
+          while (Date.now() < until && !Q.pause) { setQ(`rate limited, resuming in ${Math.ceil((until - Date.now()) / 1000)} s`); await U.sleep(250); }
           AI.resetPace();
           continue;
         }
@@ -2286,7 +2835,7 @@
           continue;
         }
         errorsInRow = 0;
-        await applyAI(stu, q, { ...r.result, model }, lq);
+        await applyAI(stu, q, { ...r.result, model }, lq, job.instr);
         Q.jobs.shift(); Q.done++;
         await persistQ();
         renderQ();
@@ -2298,7 +2847,7 @@
       Q.running = false;
       if (!Q.jobs.length && Q.total) {
         const flagged = S.students.reduce((a, s) => a + gradeOf(s).saFlags, 0);
-        Q.finished = `AI grading finished: ${Q.done} answer(s) graded${flagged ? `, ${flagged} flagged for attention` : ''}.`;
+        Q.finished = `TA #1 finished: ${Q.done} answer(s) graded${flagged ? `, ${flagged} flagged for attention` : ''}.`;
         Q.total = 0; Q.done = 0; persistQ();
         refreshDash();
       }
@@ -2306,19 +2855,52 @@
     }
   }
 
-  // AI result -> draft grade with red-pen annotations (points in the score box, comment, check/cross/circle/underline)
-  async function applyAI(stu, q, p, lq) {
+  // where the check or cross goes: the top right inside the answer box, to the left of the points box when that sits in the same corner
+  function stampAnchor(lq) {
+    const b = lq.box, sb = lq.scoreBox, PX = Layout.PX;
+    let x = b.x + b.w - 5;
+    if (sb && sb.x + sb.w > b.x + b.w - 20 && sb.x < b.x + b.w && sb.y < b.y + 14 && sb.y + sb.h > b.y) x = sb.x - 3.5;
+    return { x: x * PX, y: (b.y + 6) * PX };
+  }
+  // grading policy from Settings > Grading, sent with every request
+  function policyOf() {
+    const p = (S.settings && S.settings.policy) || {};
+    const att = Number.isFinite(+p.attemptPct) ? +p.attemptPct : 10, set = Number.isFinite(+p.setupPct) ? +p.setupPct : 80;
+    return { attemptCredit: Math.max(0, Math.min(1, att / 100)), setupCredit: Math.max(0, Math.min(1, set / 100)) };
+  }
+  // credit for writing something: a fraction of the maximum, rounded down to 0.5, at least 0.5
+  function attemptPts(max) {
+    if (!(max > 0)) return 0;
+    const v = Math.floor(max * policyOf().attemptCredit * 2) / 2;
+    return Math.min(max, Math.max(0.5, v));
+  }
+  const NOT_A_COMMENT = /^\s*incomplete answer\.?\s*$/i;   // says nothing about what is wrong: never shown to students
+
+  // TA #1 result -> draft grade. One stamp at the top right inside the answer box: a check for full credit, a cross with the
+  // feedback beside it for a wrong or partial answer, a bare cross for a blank one. Nothing else is drawn.
+  async function applyAI(stu, q, p, lq, instr) {
     stu.sa = stu.sa || {}; stu.ink = stu.ink || {};
+    const max = +q.max || 0;
     const sa = stu.sa[q.id] = { pts: null, comments: [], note: '' };
-    sa.pts = Math.max(0, Math.min(+q.max || 0, Math.round((+p.points || 0) * 2) / 2));
-    const c = String(p.comment || '').trim();
-    if (c) { if (presetsOf(q).includes(c)) sa.comments = [c]; else sa.note = c; }
+    let pts = Math.max(0, Math.min(max, Math.round((+p.points || 0) * 2) / 2));
+    let verdict = ['correct', 'partial', 'wrong', 'blank'].includes(p.verdict) ? p.verdict : '';
+    const hadVerdict = !!verdict;
+    if (!verdict) verdict = p.legible === false ? 'blank' : pts >= max && max > 0 ? 'correct' : pts <= 0 ? 'wrong' : 'partial';
+    if (verdict === 'blank') pts = 0;
+    else if (hadVerdict && p.legible !== false && pts < attemptPts(max)) pts = attemptPts(max);   // anything written earns the attempt credit
+    let fb = String(p.feedback || p.comment || '').trim();
+    if (NOT_A_COMMENT.test(fb)) fb = '';
+    sa.pts = pts;
     sa.source = 'ai'; sa.edited = false;
-    sa.aiRes = { points: p.points, rubricItems: p.rubricItems || [], comment: c, legible: p.legible !== false, confidence: p.confidence, model: p.model || '', at: Date.now() };
-    if (p.legible === false) { sa.pts = 0; sa.flag = 'illegible'; }
-    else if (p.confidence === 'low') sa.flag = 'low';
-    const ink = stu.ink[lq.page] = (stu.ink[lq.page] || []).filter(k => !(k.ai && k.q === q.id));
-    ink.push(...AI.toInk(p.marks, lq, q.id));
+    sa.aiRes = { points: p.points, rubricItems: p.rubricItems || [], comment: fb, feedback: fb, verdict, legible: p.legible !== false, confidence: p.confidence, model: p.model || '', at: Date.now() };
+    if (instr) sa.aiRes.instructions = String(instr).slice(0, 2000);
+    if (p.legible === false && !(hadVerdict && verdict === 'blank')) sa.flag = 'illegible';
+    else if (p.confidence === 'low' && verdict !== 'blank') sa.flag = 'low';
+    const ink = stu.ink[lq.page] = (stu.ink[lq.page] || []).filter(k => !(k.q === q.id && (k.ai || k.slot === 'tr')));
+    const b = lq.box, PX = Layout.PX, at = stampAnchor(lq);
+    const stamp = { id: U.uid('k'), type: verdict === 'correct' ? 'check' : 'cross', x: at.x, y: at.y, q: q.id, slot: 'tr', ai: true };
+    if (stamp.type === 'cross' && verdict !== 'blank' && fb) { stamp.text = fb.slice(0, 160); stamp.tw = Math.min(b.w * 0.55, 110) * PX; }
+    ink.push(stamp);
     markDraft(stu);
     await saveStudent(stu);
   }
@@ -2327,6 +2909,13 @@
   async function viewResults(v) {
     v.appendChild(el('h2', {}, 'Results'));
     if (!S.students.length) { v.appendChild(el('div', { class: 'card' }, 'No students scanned yet.')); return; }
+    if (S.exam.sa.length) {
+      const say = el('span', { class: 'small', id: 'taMsg', role: 'status' });
+      v.appendChild(el('div', { class: 'card row wrap', id: 'taCard' }, el('button', { class: 'btn primary', id: 'btnGradeTA', onclick: () => startTA(say) }, 'Grade written answers with TA #1'),
+        el('span', { class: 'small muted' }, 'TA #1 does not start by itself. It grades the written answers that have no grade yet.'), say));
+    }
+    v.appendChild(curveCard());
+    const vc = await versionsCard(); if (vc) v.appendChild(vc);
     v.appendChild(el('div', { id: 'dashWrap' }));
     v.appendChild(el('div', { class: 'card', id: 'approveCard' },
       el('h3', {}, 'Approve'),
@@ -2347,10 +2936,55 @@
     v.appendChild(ex);
     v.appendChild(el('div', { id: 'previewBox' }));
     renderDash();
-    await renderApproveSummary();
+    const out = await loadOut();
+    await renderApproveSummary(out);
+    // files of approved students that were interrupted (another exam was opened while they were being made): make them now
+    if (GEN.interrupted.has(S.exam.id) && !GEN.busy) { GEN.interrupted.delete(S.exam.id); generateOutputs(); }
+  }
+
+  // all versions (A, B...) of this exam: one line each and one combined gradebook
+  async function versionsCard() {
+    const root = Layout.versionRoot(S.exam);
+    const fam = S.exams.filter(x => Layout.versionRoot(x) === root).sort((a, b) => String(a.version || 'A').localeCompare(String(b.version || 'A')));
+    if (fam.length < 2) return null;
+    const parts = [];
+    for (const x of fam) parts.push({ exam: x, graded: x.id === S.exam.id ? sortGraded(S.exam, S.students.map(stu => ({ stu, g: gradeOf(stu) }))) : await gradedOf(x) });
+    const all = parts.flatMap(p => p.graded.map(r => ({ ...r, exam: p.exam })));
+    const mean = a => a.length ? U.fmt(Math.round(a.reduce((t, r) => t + (+r.g.pct || 0), 0) / a.length * 10) / 10) + '%' : 'none yet';
+    const rows = parts.map(p => el('div', { class: 'verrow', 'data-version': p.exam.version || 'A' }, el('strong', {}, 'Version ' + (p.exam.version || 'A')), ` ${p.graded.length} student(s), mean ${mean(p.graded)}`,
+      p.exam.id === S.exam.id ? el('span', { class: 'muted small' }, ' (open)') : el('button', { class: 'btn small', onclick: async () => { await selectExam(p.exam.id); go('results'); } }, 'Open')));
+    const book = () => {
+      const header = ['Name', 'Email', GB_PCT, 'Total points', 'Curve / extra', 'MC subtotal', 'SA subtotal', 'Max points', 'Version', 'Student ID', 'Status'];
+      const list = all.slice().sort((a, b) => String(a.g.name || '~').toLowerCase() < String(b.g.name || '~').toLowerCase() ? -1 : 1);
+      return { header, rows: list.map(r => [r.g.name || '', r.g.email || '', r.g.pct, r.g.total, r.g.curve || 0, r.g.mcTotal, r.g.saTotal, r.g.max, r.exam.version || 'A', r.g.id || '', r.g.status]) };
+    };
+    const name = U.safeName([(S.exam.title || 'Exam'), S.exam.course, termOf(S.exam)].map(x => String(x || '').trim()).filter(Boolean).join(' - ')) + ' - all versions';
+    return el('div', { class: 'card', id: 'versionsCard' }, el('h3', {}, `All versions combined: ${all.length} student(s), mean ${mean(all)}`), el('div', {}, rows),
+      el('div', { class: 'row wrap' },
+        el('button', { class: 'btn', id: 'btnCombinedCsv', onclick: () => { const { header, rows } = book(); U.download(new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }), name + '.csv'); } }, 'Combined gradebook (CSV)'),
+        el('button', { class: 'btn', id: 'btnCombinedXlsx', onclick: async () => { const { header, rows } = book(); U.download(new Blob([await Export.book([{ name: 'All versions', header, rows, scale: h => h === GB_PCT }])], { type: XLSX_TYPE }), name + '.xlsx'); } }, 'Combined gradebook (Excel)')));
+  }
+  // curve: points added to every student (exam.curve.add) and extra points for single students (stu.extra); they count in totals, PDFs and gradebooks
+  function curveCard() {
+    const e = S.exam;
+    const add = el('input', { type: 'number', step: 0.5, id: 'curveAdd', class: 'narrow', 'aria-label': 'Points added to every student' });
+    add.value = e.curve && e.curve.add ? e.curve.add : 0;
+    add.onchange = () => setCurve(() => { e.curve = Object.assign({}, e.curve, { add: Math.round((+add.value || 0) * 100) / 100 }); });
+    return el('div', { class: 'card', id: 'curveCard' }, el('h3', {}, 'Curve / extra points'),
+      el('p', { class: 'small muted' }, 'Points added to every student, and extra points for single students (the Extra column below). Both are shown as columns and counted in the total, the percent, the PDFs and the gradebooks.'),
+      el('div', { class: 'row wrap' }, field('Add to every student (points)', add)));
+  }
+  async function setCurve(change, stu) {
+    change();
+    await saveExam(false);
+    if (stu) await saveStudent(stu);
+    // approved students: their pages and files show the old total, so they are rebuilt
+    const appr = S.students.filter(x => x.status === 'approved');
+    if (appr.length) { const now = Date.now(); for (const x of appr) { x.approvedAt = now; await saveStudent(x); } PAGECACHE.clear(); generateOutputs(); }
+    renderDash();
   }
   function sortedGraded() {
-    return S.students.map(s => ({ stu: s, g: gradeOf(s) })).sort((a, b) => Grade.sortKey(a.g).localeCompare(Grade.sortKey(b.g)));
+    return sortGraded(S.exam, S.students.map(s => ({ stu: s, g: gradeOf(s) })));
   }
   const refreshDash = (() => { let t; return () => { if (S.view !== 'results') return; clearTimeout(t); t = setTimeout(renderDash, 250); }; })();
 
@@ -2358,7 +2992,7 @@
     const box = $('#dashWrap'); if (!box) return;
     const e = S.exam;
     const graded = sortedGraded();
-    const studs = S.students.slice().sort((a, b) => a.key - b.key);
+    const studs = graded.map(x => x.stu);
     box.innerHTML = '';
     const tot = graded.map(x => x.g.pct).sort((a, b) => a - b);
     const mean = tot.reduce((a, b) => a + b, 0) / tot.length;
@@ -2380,32 +3014,48 @@
         const r = g.sa[q.id];
         const queued = Q.jobs.some(j => j.stu === stu.id && j.q === q.id);
         const open = () => { GS.mode = 'question'; GS.q = i; GS.focus = { stu: stu.id, sa: i + 1 }; go('grade'); };
-        if (r.flag === 'low') items.push({ who, what: `SA${i + 1}: low AI confidence (draft ${U.fmt(r.pts)} / ${U.fmt(q.max)})`, kind: 'sa', sa: i + 1, stu: stu.id, open });
+        if (r.flag === 'low') items.push({ who, what: `SA${i + 1}: low TA #1 confidence (draft ${U.fmt(r.pts)} / ${U.fmt(q.max)})`, kind: 'sa', sa: i + 1, stu: stu.id, open });
         else if (r.flag === 'illegible') items.push({ who, what: `SA${i + 1}: illegible or blank (draft 0 / ${U.fmt(q.max)})`, kind: 'sa', sa: i + 1, stu: stu.id, open });
-        else if (r.pts === null && !queued && saPage(stu, q).scan) items.push({ who, what: `SA${i + 1}: ${r.flag === 'error' ? 'AI failed, needs grading' : 'needs grading'}`, kind: 'sa', sa: i + 1, stu: stu.id, open });
+        else if (r.pts === null && !queued && saPage(stu, q).scan) items.push({ who, what: `SA${i + 1}: ${r.flag === 'error' ? 'TA #1 failed, needs grading' : 'needs grading'}`, kind: 'sa', sa: i + 1, stu: stu.id, open });
       });
     });
     box.appendChild(el('div', { class: 'card' + (items.length ? ' warn' : ' ok'), id: 'attention' },
       el('h3', {}, `Needs attention (${items.length})`),
       items.length ? el('ul', { class: 'attnlist', id: 'attentionList' }, items.slice(0, 200).map(it => el('li', { class: 'attn ' + it.kind, 'data-stu': it.stu || '', 'data-sa': it.sa || '' },
         el('span', {}, el('strong', {}, it.who), ': ' + it.what), el('button', { class: 'btn small', onclick: it.open }, 'Open'))))
-        : el('p', { class: 'small' }, Q.jobs.length ? 'Nothing flagged so far; AI grading is still running.' : 'Nothing flagged. Review anything you like, or approve.')));
-    // dashboard table
+        : el('p', { class: 'small' }, Q.jobs.length ? 'Nothing flagged so far; TA #1 is still grading.' : 'Nothing flagged. Review anything you like, or approve.')));
+    // dashboard table: written-answer cells run from white (0 points) to dark green (full credit)
+    const saTint = (pts, max) => {
+      const t = max > 0 ? Math.max(0, Math.min(1, pts / max)) : 0;
+      const c0 = [255, 255, 255], c1 = [0, 100, 52];
+      const rgb = c0.map((v, i) => Math.round(v + (c1[i] - v) * t));
+      const lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+      const lum = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
+      const light = 1.05 / (lum + 0.05), dark = (lum + 0.05) / (0.0236 + 0.05);   // contrast of white text and of the dark text (#1d2b26)
+      return { bg: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`, fg: light > dark ? '#ffffff' : '#1d2b26' };
+    };
     const tbl = el('table', { class: 'gradebook', id: 'gradebook' },
-      el('thead', {}, el('tr', {}, ['#', 'ID', 'Name', 'MC', 'Written', 'Total', '%', 'Flags', 'Status', ...e.sa.map((q, i) => 'SA' + (i + 1)), ''].map(h => el('th', {}, h)))),
+      el('thead', {}, el('tr', {}, ['#', 'ID', 'Name', 'MC', 'Written', 'Curve', 'Extra', 'Total', '%', 'Flags', 'Status', ...e.sa.map((q, i) => 'SA' + (i + 1)), ''].map(h => el('th', {}, h)))),
       el('tbody', {}, graded.map((x, i) => {
         const g = x.g;
+        const extra = el('input', { type: 'number', step: 0.5, class: 'extraIn', 'aria-label': 'Extra points for this student', value: x.stu.extra ? x.stu.extra : '' });
+        extra.onchange = () => setCurve(() => { const n = Math.round((+extra.value || 0) * 100) / 100; if (n) x.stu.extra = n; else delete x.stu.extra; }, x.stu);
         return el('tr', { 'data-stu': x.stu.id, 'data-status': g.approval },
           el('td', {}, i + 1), el('td', {}, g.id), el('td', {}, g.name),
           el('td', {}, `${U.fmt(g.mcTotal)}/${U.fmt(g.mcMax)}`), el('td', {}, `${U.fmt(g.saTotal)}/${U.fmt(g.saMax)}`),
+          el('td', { class: 'curvecell' }, g.curve ? (g.curve > 0 ? '+' : '') + U.fmt(g.curve) : '0'), el('td', {}, extra),
           el('td', {}, `${U.fmt(g.total)}/${U.fmt(g.max)}`), el('td', {}, U.fmt(g.pct)),
           el('td', { class: 'flags ' + (g.attention ? 'badc' : 'okc'), title: g.status }, String(g.attention)),
           el('td', { class: 'status ' + (g.approved ? 'okc' : '') }, g.approval),
           e.sa.map((q, k) => {
             const r = g.sa[q.id];
             const queued = Q.jobs.some(j => j.stu === x.stu.id && j.q === q.id);
-            const label = queued ? 'Queued' : r.pts === null ? 'Ungraded' : (r.source === 'ai' ? 'AI' : 'Teacher');
-            return el('td', { class: 'src', 'data-sa': k + 1 }, el('button', { class: 'linkbtn srcbtn ' + label.toLowerCase(), title: 'Open this answer', onclick: () => { GS.mode = 'question'; GS.q = k; GS.focus = { stu: x.stu.id, sa: k + 1 }; go('grade'); } }, label + (r.pts !== null ? ' ' + U.fmt(r.pts) : '') + (r.flag && r.pts !== null ? ' !' : '')));
+            const label = queued ? 'queued' : r.pts === null ? 'ungraded' : (r.source === 'ai' ? 'ai' : 'teacher');
+            const who = { queued: 'Queued', ungraded: 'Ungraded', ai: 'TA #1', teacher: 'Teacher' }[label];
+            const tint = r.pts !== null && !queued ? saTint(r.pts, +q.max || 0) : null;
+            return el('td', { class: 'src sacell', 'data-sa': k + 1, 'data-pts': r.pts === null ? '' : r.pts, 'data-max': +q.max || 0, style: tint ? `background:${tint.bg};color:${tint.fg}` : '' },
+              el('button', { class: 'linkbtn srcbtn ' + label, title: who + (r.pts !== null ? `: ${U.fmt(r.pts)} of ${U.fmt(q.max)}. ` : '. ') + 'Open this answer', style: tint ? 'color:inherit' : '', onclick: () => { GS.mode = 'question'; GS.q = k; GS.focus = { stu: x.stu.id, sa: k + 1 }; go('grade'); } },
+                r.pts !== null ? `${U.fmt(r.pts)}/${U.fmt(q.max)}` : who, r.pts !== null ? el('span', { class: 'srcmini' }, who) : null, r.flag && r.pts !== null ? ' !' : ''));
           }),
           el('td', {}, el('div', { class: 'row tight' },
             el('button', { class: 'btn small', onclick: () => preview(x.stu) }, 'View'),
@@ -2414,11 +3064,12 @@
             g.approved ? el('button', { class: 'btn small btnreopen', title: 'Set back to Draft (not auto-approved again)', onclick: async () => { markDraft(x.stu); x.stu.held = true; await saveStudent(x.stu); renderDash(); } }, 'Reopen')
               : el('button', { class: 'btn small primary btnapprove', onclick: () => approveStudents([x.stu]) }, 'Approve'))));
       })));
+    if (e.sa.length) box.appendChild(el('div', { class: 'row wrap small legend', id: 'saLegend' }, el('span', { class: 'muted' }, 'Written answers, points earned:'), el('span', { class: 'legendbar', 'aria-hidden': 'true' }), el('span', {}, '0 (white)'), el('span', {}, 'full credit (dark green)')));
     box.appendChild(el('div', { class: 'card scrollx' }, tbl));
   }
 
   // ---------------- Approval: Draft -> Approved, then automatic PDFs, gradebooks and Drive saving ----------------
-  const GEN = { chain: Promise.resolve(), progress: '', busy: 0 };
+  const GEN = { chain: Promise.resolve(), progress: '', busy: 0, interrupted: new Set() };
   const PAGECACHE = new Map();   // student id -> { stamp, urls: [jpeg data URLs] } (memory only)
   const AUTO = { set: new Set(), t: null };
   function autoApproveSoon(list) {
@@ -2440,7 +3091,7 @@
   async function approveInner(list, auto) {
     const busy = list.filter(s => Q.jobs.some(j => j.stu === s.id));
     const ok = list.filter(s => !busy.includes(s));
-    if (busy.length) toast(`${busy.length} student(s) are still being graded by AI; approve them when it finishes.`, 'bad');
+    if (busy.length) toast(`${busy.length} student(s) are still being graded by TA #1; approve them when it finishes.`, 'bad');
     if (!ok.length) { if (!busy.length) toast('Everyone is already approved.'); return; }
     const now = Date.now();
     for (const s of ok) { s.status = 'approved'; s.approvedAt = now; delete s.held; await saveStudent(s); }
@@ -2471,25 +3122,30 @@
   }
 
   async function doGenerate() {
-    const e = S.exam, st = S.settings;
+    const e = S.exam, st = S.settings, examId = e.id, key = 'out:' + examId;
+    const alive = () => !!S.exam && S.exam.id === examId;   // everything below reads the open exam: stop if another exam was opened meanwhile
     const graded = sortedGraded().filter(x => x.g.approved);
-    const out = await loadOut();
+    const out = (await DB.getKV(key, null)) || { students: {}, examId };
+    out.examId = examId;
     for (const id of Object.keys(out.students)) if (!graded.some(x => x.stu.id === id)) delete out.students[id];
     const fresh = [];
     const used = new Set();
     for (let i = 0; i < graded.length; i++) {
+      if (!alive()) { GEN.interrupted.add(examId); setGen(''); return; }
       const { stu, g } = graded[i];
-      let name = fileBase(g) + '.pdf';
-      if (used.has(name)) name = U.safeName(`${e.title} - ${g.name || 'student'} ${g.id || i + 1}`) + '.pdf';
+      let name = studentFile(e, g) + '.pdf';
+      if (used.has(name)) name = U.safeName(`${g.name || 'student'} ${g.id || i + 1} - ${examFull(e)} (${U.fmt(g.pct)}%)`) + '.pdf';
       used.add(name);
       const ent = out.students[stu.id];
+      if (ent) ent.ord = i;
       if (ent && ent.stamp === stu.approvedAt && ent.name === name && ent.blob) continue;
       setGen(`Student PDF ${i + 1} of ${graded.length}: ${g.name || g.id || 'student'}`);
       const urls = await studentUrls(stu);
+      if (!alive()) { GEN.interrupted.add(examId); setGen(''); return; }
       const doc = Export.newDoc();
       doc.setProperties({ title: `${e.title} - ${g.name || g.id}`, creator: 'Exam Tool' });
       urls.forEach((u, k) => Export.addJpegPage(doc, u, k === 0));
-      out.students[stu.id] = { name, blob: doc.output('blob'), stamp: stu.approvedAt, total: g.total };
+      out.students[stu.id] = { name, blob: doc.output('blob'), stamp: stu.approvedAt, total: g.total, ord: i };
       fresh.push(stu.id);
       await U.sleep(0);
     }
@@ -2497,17 +3153,19 @@
     if (graded.length) {
       setGen('Building the class PDF...');
       const doc = Export.newDoc();
-      doc.setProperties({ title: e.title + ' - class', creator: 'Exam Tool' });
+      doc.setProperties({ title: examFull(e), creator: 'Exam Tool' });
       for (let i = 0; i < graded.length; i++) {
+        if (!alive()) { GEN.interrupted.add(examId); setGen(''); return; }
         setGen(`Class PDF: student ${i + 1} of ${graded.length}`);
         const urls = await studentUrls(graded[i].stu);
         urls.forEach(u => { Export.addJpegPage(doc, u, classPages === 0); classPages++; });
         await U.sleep(0);
       }
-      out.classPdf = { name: U.safeName(`${e.title} - class`) + '.pdf', blob: doc.output('blob'), pages: classPages };
-      const { header, rows } = gradebook(graded);
-      out.csv = { name: U.safeName(e.title + ' - gradebook') + '.csv', blob: new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }) };
-      out.xlsx = { name: U.safeName(e.title + ' - gradebook') + '.xlsx', blob: new Blob([await examXlsx(e, graded)], { type: XLSX_TYPE }) };
+      if (!alive()) { GEN.interrupted.add(examId); setGen(''); return; }
+      out.classPdf = { name: examFull(e) + '.pdf', blob: doc.output('blob'), pages: classPages };
+      const { header, rows } = gradebookOf(e, graded);
+      out.csv = { name: examFull(e) + '.csv', blob: new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }) };
+      out.xlsx = { name: examFull(e) + '.xlsx', blob: new Blob([await examXlsx(e, graded)], { type: XLSX_TYPE }) };
     } else { delete out.classPdf; delete out.csv; delete out.xlsx; }
     out.at = Date.now(); out.count = graded.length; out.fresh = fresh.length;
     out.cloud = null;
@@ -2525,15 +3183,15 @@
         setGen('Saving the class PDF to Google Drive...');
         const rc = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'savePdf', exam, filename: out.classPdf.name, b64: await b64(out.classPdf.blob) });
         setGen('Saving the gradebook to Google Sheets...');
-        const { header, rows } = gradebook(graded);
+        const { header, rows } = sheetBookOf(e, graded);
         const rg = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'saveGrades', exam, header, rows });
         await rememberGradebook(e.id, rg);
         out.cloud = { ok: true, pdfs: n + 1, rows: rows.length, sheet: rg.url || '', folder: rc.folder || '' };
       } catch (err) { out.cloud = { ok: false, error: err.message }; }
     }
-    await DB.setKV(outKey(), out);
+    await DB.setKV(key, out);   // always the exam this run was for, even if another exam is open now
     setGen('');
-    await renderApproveSummary(out);
+    if (alive()) await renderApproveSummary(out);
     if (out.cloud && !out.cloud.ok) toast('Saving to Google Drive failed: ' + out.cloud.error, 'bad');
     else toast(`Done: ${graded.length} approved student(s), PDFs and gradebooks ready${out.cloud ? ' and saved to Google Drive' : ''}.`, 'good');
   }
@@ -2549,8 +3207,10 @@
 
   async function renderApproveSummary(out) {
     const box = $('#approveSummary'); if (!box || !S.exam) return;
+    const examId = S.exam.id;
     out = out || await loadOut();
     box.innerHTML = '';
+    if (!S.exam || S.exam.id !== examId || (out.examId && out.examId !== examId)) return;   // never show another exam's files
     if (!out.at || !out.count) return;
     const n = Object.keys(out.students).length;
     const cloud = out.cloud;
@@ -2562,14 +3222,15 @@
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn primary', id: 'btnZip', onclick: async () => {
           const o = await loadOut();
+          if (o.examId && o.examId !== S.exam.id) return;
           const blob = await Export.zip(outFiles(o));
-          U.download(blob, U.safeName(S.exam.title + ' - graded') + '.zip');
+          U.download(blob, examFull(S.exam) + '.zip');
         } }, 'Download all (ZIP)'),
         out.classPdf ? el('button', { class: 'btn small', id: 'dlClass', onclick: () => U.download(out.classPdf.blob, out.classPdf.name) }, 'Class PDF') : null,
         out.xlsx ? el('button', { class: 'btn small', id: 'dlXlsx', onclick: () => U.download(out.xlsx.blob, out.xlsx.name) }, 'Excel') : null,
         out.csv ? el('button', { class: 'btn small', id: 'dlCsv', onclick: () => U.download(out.csv.blob, out.csv.name) }, 'CSV') : null),
       (() => {
-        const list = Object.values(out.students).filter(s => s && s.blob).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+        const list = Object.values(out.students).filter(s => s && s.blob).sort((a, b) => ((a.ord ?? 1e6) - (b.ord ?? 1e6)) || String(a.name).localeCompare(String(b.name)));
         if (!list.length) return null;
         const sel = el('select', { id: 'dlOneSel' }, list.map((s, i) => el('option', { value: i }, String(s.name).replace(/\.pdf$/i, ''))));
         return el('div', { class: 'row wrap', id: 'dlOne' }, el('label', {}, 'One student: ', sel),
@@ -2612,7 +3273,7 @@
     box.scrollIntoView({ behavior: 'smooth' });
   }
 
-  function fileBase(g) { return U.safeName(`${S.exam.title} - ${g.name || g.id || 'student'}`); }
+  function fileBase(g) { return studentFile(S.exam, g); }
   async function studentPdf(stu) {
     const { g, pages } = await renderStudentPages(stu, 1);
     const doc = Export.pdfFromCanvases(pages, `${S.exam.title} - ${g.name || g.id}`);
@@ -2634,7 +3295,7 @@
   async function exportCombined(graded) {
     const p = $('#exportProgress');
     const doc = Export.newDoc();
-    doc.setProperties({ title: S.exam.title + ' - class', creator: 'Exam Tool' });
+    doc.setProperties({ title: examFull(S.exam), creator: 'Exam Tool' });
     let first = true;
     for (let i = 0; i < graded.length; i++) {
       p.textContent = `Rendering student ${i + 1} / ${graded.length}`;
@@ -2642,13 +3303,13 @@
       pages.forEach(c => { Export.addCanvasPage(doc, c, first); first = false; });
       await U.sleep(0);
     }
-    U.download(doc.output('blob'), U.safeName(`${S.exam.title} - class`) + '.pdf');
+    U.download(doc.output('blob'), examFull(S.exam) + '.pdf');
     p.textContent = `Combined PDF: ${graded.length} students, ${graded.length * L().pageCount} pages.`;
   }
   function gradebook(graded) { return gradebookOf(S.exam, graded); }
   function exportCSV(graded) {
     const { header, rows } = gradebook(graded);
-    U.download(new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }), U.safeName(S.exam.title + ' - gradebook') + '.csv');
+    U.download(new Blob([Export.csv([header, ...rows])], { type: 'text/csv' }), examFull(S.exam) + '.csv');
   }
   function itemStats(graded, exam) {
     exam = exam || S.exam;
@@ -2661,7 +3322,7 @@
     return rows;
   }
   async function exportXLSX(graded) {
-    U.download(new Blob([await examXlsx(S.exam, graded)], { type: XLSX_TYPE }), U.safeName(S.exam.title + ' - gradebook') + '.xlsx');
+    U.download(new Blob([await examXlsx(S.exam, graded)], { type: XLSX_TYPE }), examFull(S.exam) + '.xlsx');
   }
   async function cloudSave(graded) {
     const st = S.settings, p = $('#exportProgress');
@@ -2674,7 +3335,7 @@
         const b64 = doc.output('datauristring').split(',')[1];
         await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'savePdf', exam, filename: fileBase(g) + '.pdf', b64 });
       }
-      const { header, rows } = gradebook(graded);
+      const { header, rows } = sheetBookOf(S.exam, graded);
       p.textContent = 'Saving gradebook to Google Sheets...';
       const r = await Export.cloudPost(st.cloudUrl, st.cloudToken, { action: 'saveGrades', exam, header, rows });
       await rememberGradebook(S.exam.id, r);
@@ -2712,7 +3373,7 @@
     autoAp.onchange = () => { st.autoApprove = autoAp.checked; saveSettings(); };
     v.appendChild(el('div', { class: 'card', id: 'approveSettings' }, el('h3', {}, 'Approval'),
       el('label', { class: 'small' }, autoAp, ' Auto-approve when no flags'),
-      el('p', { class: 'small muted' }, 'When on, a student is approved automatically as soon as everything is graded and nothing needs attention (no unclear bubbles, ID or page problems, low-confidence or illegible AI grades). Approval generates the PDFs and gradebooks and saves them to Google Drive if it is set up. Off by default.')));
+      el('p', { class: 'small muted' }, 'When on, a student is approved automatically as soon as everything is graded and nothing needs attention (no unclear bubbles, ID or page problems, low-confidence or illegible TA #1 grades). Approval generates the PDFs and gradebooks and saves them to Google Drive if it is set up. Off by default.')));
     const est = await DB.estimate();
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Data and backup'),
       el('p', { class: 'small muted', id: 'backupNote' }, 'Exams save to this device and to your Google Drive automatically. Scan images stay on this device (the Drive copy has the exam, scores, marks and comments); "Export backup (with scans)" keeps the images too.'),
@@ -2731,10 +3392,12 @@
 
   async function aiSettingsCard() {
     const st = S.settings, ai = st.ai;
-    const card = el('div', { class: 'card', id: 'aiSettings' }, el('h3', {}, 'AI grading of written answers (Google Gemini)'));
-    if (!aiReady()) card.appendChild(el('p', { class: 'small warntext', id: 'aiNeedServer' }, 'Needs the server address above and a sign-in, with a GEMINI_KEY script property on that server.'));
+    const card = el('div', { class: 'card', id: 'aiSettings' }, el('h3', {}, 'Grading: TA #1 and credit rules'));
+    if (!aiReady()) card.appendChild(el('p', { class: 'small warntext', id: 'aiNeedServer' }, 'Needs the server address above and a sign-in, with the grading key set on that server.'));
     const on = el('input', { type: 'checkbox', id: 'ai_on', checked: !!ai.enabled });
-    on.onchange = () => { ai.enabled = on.checked; saveSettings(); if (ai.enabled) { enqueueMissing(); runQueue(); } else renderQ(); };
+    on.onchange = () => { ai.enabled = on.checked; saveSettings(); renderQ(); };
+    const auto = el('input', { type: 'checkbox', id: 'ta_auto', checked: !!st.autoTA });
+    auto.onchange = () => { st.autoTA = auto.checked; saveSettings(); };
     const sel = el('select', { id: 'ai_model' });
     const fillModels = () => {
       sel.innerHTML = '';
@@ -2746,18 +3409,23 @@
     fillModels();
     sel.onchange = () => { ai.model = sel.value; saveSettings(); };
     const num = (key, attrs) => { const i = el('input', { type: 'number', class: 'narrow', ...attrs }); i.value = ai[key]; i.oninput = () => { if (+i.value > 0) { ai[key] = +i.value; saveSettings(); } }; return i; };
+    const pol = (key, id, dflt) => { const i = el('input', { type: 'number', class: 'narrow', id, min: 0, max: 100, step: 1 }); i.value = Number.isFinite(+st.policy[key]) ? st.policy[key] : dflt; i.oninput = () => { const v = +i.value; if (i.value !== '' && v >= 0 && v <= 100) { st.policy[key] = v; saveSettings(); } }; return i; };
     const msg = el('span', { class: 'small', id: 'aiTestMsg' });
     const loadModels = async () => {
       msg.textContent = 'Contacting the server...';
       try {
         const r = await AI.post(st.cloudUrl, st.cloudToken, { action: 'aiModels' });
-        if (!r.ok) { msg.textContent = 'Failed: ' + r.error; return; }
+        if (!r.ok) { msg.textContent = 'Failed: ' + taText(r.error); return; }
         ai.models = r.models || []; await saveSettings(); fillModels();
         msg.textContent = `Connected. ${ai.models.length} models available; using ${AI.modelOf(ai) || 'none'}.`;
-      } catch (err) { msg.textContent = 'Failed: ' + err.message; }
+      } catch (err) { msg.textContent = 'Failed: ' + taText(err.message); }
     };
     const used = await AI.today();
-    card.appendChild(el('label', { class: 'small' }, on, ' Grade written answers automatically with AI after scanning (drafts you can review)'));
+    card.appendChild(el('label', { class: 'small' }, on, ' Use TA #1 for written answers (drafts you can review)'));
+    card.appendChild(el('label', { class: 'small block' }, auto, ' Start TA #1 by itself after scanning (off by default: you press the button)'));
+    card.appendChild(el('div', { class: 'row wrap' },
+      field('Credit for writing something (% of the points)', pol('attemptPct', 'pol_attempt', 10), 'Default 10%: 0.5 of 5, 1 of 10. Empty boxes get 0.'),
+      field('Credit when the setup is right but the final answer is wrong (%)', pol('setupPct', 'pol_setup', 80), 'Default 80% of the points. Sent to TA #1 with every answer.')));
     card.appendChild(el('div', { class: 'row wrap' },
       field('Model', sel),
       field('Requests per minute', num('rpm', { id: 'ai_rpm', min: 1, max: 60 })),
@@ -2765,9 +3433,9 @@
     card.appendChild(el('div', { class: 'row wrap' },
       el('button', { class: 'btn', id: 'btnAiTest', disabled: !aiReady(), onclick: loadModels }, 'Test connection and load models'), msg));
     card.appendChild(el('div', { class: 'small muted ainote' },
-      el('p', {}, 'Google\'s free tier allows a limited number of requests per minute and per day for each model (often around 10 to 30 per minute and a few hundred to about a thousand per day; Google changes these limits). One answer is one request. The app slows itself down and stops at the daily limit set here.'),
-      el('p', {}, 'For each written answer, only the cropped image of the student\'s answer box is sent, together with the same box from your uploaded key (model answer and rubric), the question, any typed key or rubric, and the preset comments. Student names, IDs and the cover page are never sent.'),
-      el('p', {}, 'On Google\'s free tier, submitted content may be used by Google to improve its products and may be read by human reviewers. You are responsible for following your school\'s privacy rules (for example FERPA) before using this feature. AI grades are drafts: nothing is final until you approve.')));
+      el('p', {}, 'The service has limits on requests per minute and per day (they change over time). One answer is one request. The app slows itself down and stops at the daily limit set here.'),
+      el('p', {}, 'For each written answer, only the cropped image of the student\'s answer box is sent, together with the same box from your uploaded key (model answer and rubric), the question, the grading guide, any typed key or rubric, and the preset comments. Student names, IDs and the cover page are never sent.'),
+      el('p', {}, 'On the free tier, submitted content may be used to improve the provider\'s products and may be read by human reviewers. You are responsible for following your school\'s privacy rules (for example FERPA) before using this feature. TA #1 grades are drafts: nothing is final until you approve.')));
     return card;
   }
 
@@ -2800,15 +3468,15 @@
   // ---------------- Help ----------------
   function viewHelp(v) {
     const steps = [
-      ['Make the exam', 'Exam template: choose the number of questions and download the Word template (it looks like the printed exam, bubbles included), type the questions in its grey boxes, pick each correct answer from the drop-down, then Upload filled template; it is read without AI. Or click Make exam to type the questions in the app with a live preview, or Upload my exam (Word, PDF, text or page photos) to convert an exam in another format (AI only if the parser cannot read it). Check the imported questions, then Create exam. Always print from the app (Print / download exam PDF), not the Word file: the app prints the exact bubble positions. Download answer key PDF gives the key. Figures are not copied: add them by hand.'],
+      ['Make the exam', 'Exam template: choose the number of questions and download the Word template (it looks like the printed exam, bubbles included), type the questions in its grey boxes, pick each correct answer from the drop-down, then Upload filled template; it is read directly. Or click Make exam to type the questions in the app with a live preview, or Upload my exam (Word, PDF, text or page photos) to convert an exam in another format (TA #1 only if the parser cannot read it). Check the imported questions, then Create exam. Always print from the app (Print / download exam PDF), not the Word file: the app prints the exact bubble positions. Download answer key PDF gives the key. Figures are not copied: add them by hand.'],
       ['Set up exam', 'Exams > New exam. Enter school, course, title, date, version and the number of student-ID digits. Add multiple-choice questions (one by one or with Bulk paste) with points, and written-response questions with maximum points and box height. Typed model answers and rubrics are optional.'],
       ['Print', 'Print > check the preflight result > Download exam PDF. Print at actual size on US Letter.'],
-      ['Answer key', 'Four ways, all on Setup or Scan. Upload key: take one blank copy, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside every written-answer box. Setup or Scan > Upload key (PDF or photos, any page order). The app reads the multiple-choice key from the bubbles and keeps each box as that question\'s key and rubric. Confirm any key answers it could not read. Load key: copy the key of another exam saved on this device (differences are shown before it is applied). Key in the scans: bubble the student ID 0000000 (all zeros) on the filled key, scan it with the student papers; the app finds it, removes it from the student list, reads it and shows the key for confirmation. Auto key: the app proposes the key from the students\' scanned work (multiple choice by agreement between papers, written answers by AI) and shows the agreement or AI confidence for each question. Key in the scans and Auto key grade nothing until you confirm the key. A new key regrades everything.'],
-      ['Scan students', 'Scan > Upload student scans (scanner PDFs or photos; one file per student or the whole class) or use the camera. Everything is graded automatically: bubbles are read and marked, and when AI grading is set up (Settings), every written answer is graded by AI in the background with red-pen marks, points and a comment. The progress bar under the menu shows the queue; it keeps going while you move around and resumes after a reload.'],
-      ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by AI or by you. "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or illegible AI grades (illegible answers get 0 until you change them). Open any student or question to change points, comments or marks; your changes mark the item as teacher-graded. Use "Re-run AI on this question" if needed.'],
+      ['Answer key', 'Four ways, all on Setup or Scan. Upload key: take one blank copy, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside every written-answer box. Setup or Scan > Upload key (PDF or photos, any page order). The app reads the multiple-choice key from the bubbles and keeps each box as that question\'s key and rubric. Confirm any key answers it could not read. Load key: copy the key of another exam saved on this device (differences are shown before it is applied). Key in the scans: bubble the student ID 0000000 (all zeros) on the filled key, scan it with the student papers; the app finds it, removes it from the student list, reads it and shows the key for confirmation. Auto key: the app proposes the key from the students\' scanned work (multiple choice by agreement between papers, written answers by TA #1) and shows the agreement or TA #1 confidence for each question. Key in the scans and Auto key grade nothing until you confirm the key. Grading guide: next to Upload key, Upload grading guide (.md or .txt) or Make grading guide (TA #1 writes it from the questions, keys, rubrics and class context; you edit it and save). The guide goes to TA #1 with every written answer, so answers outside the key are still accepted. A new key regrades multiple choice at once.'],
+      ['Scan students', 'Scan > Upload student scans (scanner PDFs or photos; one file per student or the whole class) or use the camera. Bubbles are read and graded at once. TA #1 never starts by itself: press Grade written answers with TA #1 (Grade or Results) when you are ready, or grade the answers yourself. Each answer gets points and one stamp (a check, or a cross with what was wrong). The progress bar under the menu shows the queue; Pause stops it.'],
+      ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by TA #1 or by you; written-answer cells run from white (0 points) to dark green (full credit). "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or unreadable TA #1 grades. Open any student or question to change points, comments or marks (Check, Cross, Pen, Eraser, Undo sit under each answer); your changes mark the item as teacher-graded. Use "Re-run TA #1 on this question" with a note about what to change or look for. Curve / extra points on Results are counted in totals, PDFs and gradebooks. Grade has two views: all students (scroll) or one paper at a time (Previous, Next, arrow keys).'],
       ['Approve', 'Results > Approve all (or Approve per student). Approving generates each student\'s marked PDF, the combined class PDF and the Excel and CSV gradebooks, and saves them to Google Drive / Sheets when the server is set up; otherwise use Download all (ZIP). Editing an approved student sets it back to Draft; approve again to regenerate. Settings > Approval can auto-approve students with no flags.'],
       ['Saving', 'Exams save to this device and to your Google Drive automatically (folder Exam Tool > Exams, one file per exam), a few seconds after each change. The Save button in the top bar (or Ctrl+S) saves at once and the text next to it shows the time of the last save on this device and in Drive. Scan images stay on the device that scanned them; Drive holds the exam, scores, marks, comments and approval. An exam that is only in Drive shows "In Drive" on Exams: click Open to copy it to this device.'],
-      ['Grades and gradebook', 'Each exam on Exams has Gradebook (Excel) and Gradebook (CSV) for the students graded so far (drafts included), and Open in Google Sheets once saved. Download full gradebook (Excel) gives one workbook: sheet "All exams" with every student by Student ID and a percent and points column per exam plus the average, then one sheet per exam. Percent columns use Excel\'s green-yellow-red color scale. Save to Google Drive on Results also updates the Gradebook sheet in Drive, including its "All exams" tab.'],
+      ['Grades and gradebook', 'Each exam on Exams has Gradebook (Excel) and Gradebook (CSV) for the students graded so far (drafts included), named like "Exam 4 - Biochemistry I - Fall 2026", and Open in Google Sheets once saved. Columns: Name, Email, Exam grade (%), Total points, Curve / extra, MC subtotal, then every item. Students are in roster order. Student PDFs are named "Name - Exam 4 - Biochemistry I - Fall 2026 (87.5%)". Download full gradebook (Excel) gives one workbook: sheet "All exams" with every student by Student ID and a percent and points column per exam plus the average, then one sheet per exam. Percent columns use Excel\'s green-yellow-red color scale. Save to Google Drive on Results also updates the Gradebook sheet in Drive, including its "All exams" tab.'],
       ['Backup', 'Settings > Export backup (with scans) keeps a copy of everything, scan images included. Without it, scan images exist only on the device that scanned them; everything else is also in Google Drive.']
     ];
     v.appendChild(el('h2', {}, 'Help'));
@@ -2821,6 +3489,6 @@
   }
 
   // expose a small hook for automated tests
-  window.ExamGrader = { S, Q, go, selectExam, parseBulk, importFiles, runAiImport, gradeOf, renderStudentPages, saveExam, commitBatch, makeScan, approveStudents, runQueue, loadOut: () => loadOut(), genChain: () => GEN.chain, genBusy: () => GEN.busy + (AUTO.set.size ? 1 : 0) };
+  window.ExamGrader = { S, Q, guideFull, go, selectExam, parseBulk, importFiles, runAiImport, gradeOf, renderStudentPages, saveExam, commitBatch, makeScan, approveStudents, runQueue, loadOut: () => loadOut(), genChain: () => GEN.chain, genBusy: () => GEN.busy + (AUTO.set.size ? 1 : 0) };
   window.addEventListener('DOMContentLoaded', boot);
 })();

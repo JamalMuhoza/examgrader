@@ -210,7 +210,18 @@ const Annot = (() => {
     const ink = (stu.ink && stu.ink[pageNo]) || [];
     ink.forEach(st => {
       if (st.type === 'check') check(ctx, st.x, st.y, s * 1.3, U.rng(st.id || 'c'), W * 1.1);
-      else if (st.type === 'cross') cross(ctx, st.x, st.y, s * 1.3, U.rng(st.id || 'x'), W * 1.1);
+      else if (st.type === 'cross') {
+        const R2 = U.rng(st.id || 'x');
+        cross(ctx, st.x, st.y, s * 1.3, R2, W * 1.1);
+        // a word or two of what was wrong, written to the left of the cross (right-aligned against it)
+        if (st.text) {
+          const maxW = st.tw || 60 * s;
+          let px = 4.6 * s, lines = wrapHand(ctx, st.text, maxW, px);
+          while (lines.length > 3 && px > 3.0 * s) { px -= 0.3 * s; lines = wrapHand(ctx, st.text, maxW, px); }
+          if (lines.length > 3) { lines = lines.slice(0, 3); lines[2] = lines[2].replace(/\s*\S*$/, '') + '...'; }
+          lines.forEach((ln, i) => hand(ctx, ln, st.x - 4.2 * s, st.y + 1.2 * s + i * px * 0.95, px, R2, { weight: 600, align: 'right', rot: j(R2, 0.012) }));
+        }
+      }
       else inkStroke(ctx, st);
     });
   }

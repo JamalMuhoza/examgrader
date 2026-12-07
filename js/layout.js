@@ -70,21 +70,30 @@ const Layout = (() => {
   const imgFmt = src => /^data:image\/png/.test(src) ? 'PNG' : 'JPEG';
 
   // ---------- rich text: ^{..} superscript, _{..} subscript ----------
-  const MARK = /\^\{([^{}]*)\}|_\{([^{}]*)\}/g;
-  const hasMarkup = t => /\^\{[^{}]*\}|_\{[^{}]*\}/.test(String(t || ''));
+  const MARK = /\^\{([^{}]*)\}|_\{([^{}]*)\}|\$([^$\n]+)\$/g;
+  const mathCache = new Map();   // LaTeX -> { src (png data URL), wEx, hEx, vEx } filled by prepareMath
+  const EXEM = 0.431;            // MathJax ex height in em
+  const hasMarkup = t => /\^\{[^{}]*\}|_\{[^{}]*\}/.test(String(t || '')) || (mathCache.size > 0 && [...String(t || '').matchAll(/\$([^$\n]+)\$/g)].some(m => mathCache.has(m[1])));
   const SCRIPT = 0.68;
   function runsOf(text) {
     const out = []; let last = 0, m;
     text = String(text || ''); MARK.lastIndex = 0;
     while ((m = MARK.exec(text))) {
+      if (m[3] !== undefined && !mathCache.has(m[3])) { MARK.lastIndex = m.index + 1; continue; }   // a dollar sign pair that is not rendered math stays text
       if (m.index > last) out.push({ t: text.slice(last, m.index), k: 0 });
-      out.push({ t: m[1] !== undefined ? m[1] : m[2], k: m[1] !== undefined ? 1 : -1 });
+      if (m[3] !== undefined) out.push({ t: '', k: 3, m: mathCache.get(m[3]), tex: m[3] });
+      else out.push({ t: m[1] !== undefined ? m[1] : m[2], k: m[1] !== undefined ? 1 : -1 });
       last = m.index + m[0].length;
     }
     if (last < text.length) out.push({ t: text.slice(last), k: 0 });
     return out;
   }
-  function runW(doc, r, size) { doc.setFontSize(r.k ? size * SCRIPT : size); return doc.getTextWidth(r.t); }
+  // rendered math: size in mm at a font size (never taller than about 1.3 text lines)
+  function mathBox(r, size) {
+    const e = r.m, u = EXEM * size * PTMM, k = Math.min(1, lh(size) * 1.3 / (e.hEx * u));
+    return { w: e.wEx * u * k, h: e.hEx * u * k, d: -e.vEx * u * k };
+  }
+  function runW(doc, r, size) { if (r.k === 3) return mathBox(r, size).w + 0.4; doc.setFontSize(r.k ? size * SCRIPT : size); return doc.getTextWidth(r.t); }
   // greedy word wrap of runs; a word may hold several runs ("H_{2}O"); lines are { runs: [...] }
   function richWrap(doc, text, width, size, style, uni) {
     setF(doc, style, uni);
@@ -94,6 +103,7 @@ const Layout = (() => {
       const words = []; let cur = [];
       runsOf(par).forEach(r => {
         const t = uni ? r.t : U.pdfText(r.t);
+        if (r.k === 3) { cur.push(r); return; }
         if (r.k) { cur.push({ t, k: r.k }); return; }
         t.split(/(\s+)/).forEach(seg => {
           if (!seg) return;
@@ -137,7 +147,7 @@ const Layout = (() => {
       if (pw + w <= width) { pc.push(...sg); pw += w; return; }
       flush();
       if (w <= width) { pc.push(...sg); pw = w; return; }
-      sg.forEach(r => [...r.t].forEach(ch => {   // a segment wider than the line: break between characters
+      sg.forEach(r => r.k === 3 ? (pw + runW(doc, r, size) > width && pc.length && flush(), pc.push(r), pw += runW(doc, r, size)) : [...r.t].forEach(ch => {   // a segment wider than the line: break between characters
         const c = { t: ch, k: r.k }, cw = runW(doc, c, size);
         if (pw + cw > width && pc.length) flush();
         const last = pc[pc.length - 1];
@@ -150,6 +160,7 @@ const Layout = (() => {
   }
   function drawRuns(doc, runs, x, y, size) {
     runs.forEach(r => {
+      if (r.k === 3) { const b = mathBox(r, size); try { doc.addImage(r.m.src, 'PNG', x, y + b.d - b.h, b.w, b.h, 'm:' + r.tex); } catch (e) { console.error('math', e); } x += b.w + 0.4; return; }
       doc.setFontSize(r.k ? size * SCRIPT : size);
       const dy = r.k === 1 ? -size * 0.36 * PTMM : r.k === -1 ? size * 0.2 * PTMM : 0;
       doc.text(r.t, x, y + dy);
@@ -181,6 +192,75 @@ const Layout = (() => {
     return lines;
   }
 
+
+  // ---------- math: $...$ LaTeX rendered once to a crisp PNG (MathJax 3 SVG output, no fonts to embed) ----------
+  const MJ_URL = 'https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-svg.min.js';
+  let mjLoading = null;
+  function loadMJ() {
+    if (window.MathJax && window.MathJax.tex2svg) return Promise.resolve(true);
+    if (!mjLoading) {
+      window.MathJax = { startup: { typeset: false }, svg: { fontCache: 'none' } };
+      mjLoading = new Promise(res => {
+        const sc = document.createElement('script'); sc.src = MJ_URL; sc.async = true;
+        sc.onload = () => { const pr = window.MathJax.startup && window.MathJax.startup.promise; (pr || Promise.resolve()).then(() => res(true), () => res(false)); };
+        sc.onerror = () => { mjLoading = null; res(false); };
+        document.head.appendChild(sc);
+      });
+    }
+    return mjLoading;
+  }
+  async function renderMath(tex) {
+    if (mathCache.has(tex)) return mathCache.get(tex);
+    if (!(await loadMJ())) return null;
+    try {
+      const node = window.MathJax.tex2svg(tex, { display: false });
+      if (node.querySelector('[data-mjx-error]')) return null;
+      const svg = node.querySelector('svg');
+      const wEx = parseFloat(svg.getAttribute('width')), hEx = parseFloat(svg.getAttribute('height'));
+      const va = /vertical-align:\s*(-?[\d.]+)ex/.exec(svg.getAttribute('style') || ''), vEx = va ? +va[1] : 0;
+      const S = 40;   // pixels per ex
+      svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      svg.setAttribute('width', (wEx * S) + 'px'); svg.setAttribute('height', (hEx * S) + 'px');
+      svg.setAttribute('style', 'color:#000');
+      const xml = new XMLSerializer().serializeToString(svg);
+      const img = new Image(); img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+      await img.decode();
+      const c = document.createElement('canvas'); c.width = Math.max(1, Math.ceil(wEx * S)); c.height = Math.max(1, Math.ceil(hEx * S));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const e = { src: c.toDataURL('image/png'), wEx, hEx, vEx };
+      mathCache.set(tex, e); return e;
+    } catch (err) { console.error('math', tex, err); return null; }
+  }
+  function mathTexts(exam) {
+    const out = new Set(), add = t => { String(t || '').replace(/\$([^$\n]+)\$/g, (_, x) => { out.add(x); return ''; }); };
+    (exam.mc || []).forEach(q => { add(q.stem); (q.choices || []).forEach(add); });
+    (exam.sa || []).forEach(q => { add(q.prompt); (q.parts || []).forEach(add); });
+    return [...out];
+  }
+  // render every $...$ of the exam (call before compute / buildPDF); resolves true when all rendered
+  async function prepareMath(exam) {
+    const need = mathTexts(exam).filter(t => !mathCache.has(t));
+    if (!need.length) return true;
+    const r = await Promise.all(need.map(renderMath));
+    return r.every(Boolean);
+  }
+  async function mathPreview(tex) { const e = await renderMath(tex); return e ? { src: e.src, w: e.wEx * 8, h: e.hEx * 8 } : null; }
+
+  // ---------- versions ----------
+  function versionRoot(exam) { return (exam && exam.versionOf) || (exam && exam.id); }
+  function makeVersion(exam, letter, opts = {}) {
+    const v = JSON.parse(JSON.stringify(exam));
+    ['layout', 'layoutSig', 'printedSig', 'created', 'updated'].forEach(k => delete v[k]);
+    v.id = U.uid('e_'); v.version = letter || 'B'; v.versionOf = versionRoot(exam);
+    const rnd = U.rng(v.id + '|' + v.version);
+    const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+    let order = shuffle((v.mc || []).map((q, i) => i));
+    if (order.length > 1 && order.every((o, i) => o === i)) order.push(order.shift());   // never the same order as A
+    v.mc = order.map(i => v.mc[i]);
+    if (opts.shuffleWritten) { const so = shuffle((v.sa || []).map((q, i) => i)); v.sa = so.map(i => v.sa[i]); }
+    return v;
+  }
+
   // ---------- layout computation ----------
   // homework / quiz (Nov 25 2026): ten multiple choice on page 1, no exception. Try two columns with smaller and smaller type, then one
   // full-width column (choices side by side), then smaller pictures; the first arrangement that fits is used.
@@ -203,9 +283,11 @@ const Layout = (() => {
     };
     const PT = 25.4 / 72;   // mm per PDF point (pictures cut from the teacher's PDF)
     // ---- cover (exam) or a compact header strip on page 1 (homework, quiz) ----
-    const nd = Math.max(1, Math.min(12, exam.idDigits | 0 || 7));
+    const S2 = exam.style === 2;   // new standard (Dec 2026): minimal cover, nothing repeated on inner pages, black rule, two-column multiple choice
+    const nd = S2 && exam.idDigits === 0 ? 0 : Math.max(1, Math.min(12, exam.idDigits | 0 || 7));
     const compact = isCompact(exam), head = compact || !!exam.noCover;   // exam.noCover (Dec 2026): exam starts on page 1 under a header strip, no cover page
-    L.kind = kindOf(exam);
+    L.kind = kindOf(exam); L.style = S2 ? 2 : 1;
+    const TC = compact || (S2 && exam.mcColumns !== 1);   // multiple choice in two columns
     let headEnd = null;
     if (head) {
       const cover = { page: 1, compact: true };
@@ -246,7 +328,8 @@ const Layout = (() => {
       const cover = { page: 1 };
       cover.name = { x: CONTENT.left, y: 74, w: 112, h: 14 };
       cover.score = { x: 146, y: 74, w: 50, h: 30 };
-      const idTop = 110;
+      let idTop = 110;
+      if (S2) { cover.name = { x: CONTENT.left, y: 80, w: 112, h: 12 }; cover.score = { x: 146, y: 76, w: 50, h: 22 }; idTop = 114; }
       const colW = 7.2;
       const idX0 = CONTENT.left + 4;
       cover.idBox = { x: CONTENT.left, y: idTop, w: nd * colW + 8, h: 0 };
@@ -258,7 +341,8 @@ const Layout = (() => {
         for (let d = 0; d < 10; d++) bubbles.push({ d, x, y: idTop + 19 + d * 6.2 });
         cover.id.cols.push({ c, x, write, bubbles });
       }
-      cover.idBox.h = 19 + 10 * 6.2 + 1;
+      cover.idBox.h = nd ? 19 + 10 * 6.2 + 1 : 0;
+      if (!nd) { cover.id.none = true; cover.idBox.w = 0; }
       cover.instr = { x: cover.idBox.x + cover.idBox.w + 8, y: idTop, w: CONTENT.right - (cover.idBox.x + cover.idBox.w + 8) };
       L.cover = cover;
       L.pages.push({ no: 1, kind: 'cover' });
@@ -289,7 +373,7 @@ const Layout = (() => {
     const COLDX = 89, COL2_X0 = 108.5;
     const FLAT_TXT = BUB_R + (chX - bubX), FLAT_GAP = 5.2;  // side-by-side choices: bubble edge to text, text end to the next bubble edge (room for marks)                     // column 2 offset; left edge of column 2's mark lane
     const WIDE = compact && !!exam._wide;   // ten questions that do not fit in two columns: one full-width column, choices side by side on one line
-    const stemW = compact && !WIDE ? 76 : CONTENT.right - stemX, chW = stemW - (chX - stemX);
+    const stemW = TC && !WIDE ? 76 : CONTENT.right - stemX, chW = stemW - (chX - stemX);
     // original look: one scale for every cut-out so the type size stays even (shrunk only when the widest piece needs it)
     const lookOn = q => exam.keepLook !== false && q.look && !q.useText && (q.look.stem || (q.look.choices || []).some(Boolean));
     let maxS = 0, maxC = 0;
@@ -361,7 +445,7 @@ const Layout = (() => {
       placed.push({ h, make: (top, page, col) => {
         const ox = col * COLDX, sx = stemX + ox;
         const item = { qid: q.id, num: qi + 1, label: q.label || String(qi + 1), page, r: MR, top, h, stem: { x: sx, y: top, lines: stemLines }, choices: [], lane: { x0: col ? COL2_X0 : 11.5, x1: bubX + ox - BUB_R - 0.6 }, uni, look };
-        if (compact) { item.col = col; item.numX = 29.5 + ox; }
+        if (TC) { item.col = col; item.numX = 29.5 + ox; }
         if (stemImg) { item.stem.img = { x: sx, y: top + stemImg.dy, w: stemImg.w, h: stemImg.h }; item.stem.numY = top + numY; }
         let iy = top + (stemImg ? stemImg.dy + stemImg.h + 0.6 : Math.max(1, stemLines.length) * STEM_LH + 0.6);
         if (sImgs.length) item.stem.imgs = sImgs.map(f => { const r = { x: sx, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; });
@@ -381,7 +465,7 @@ const Layout = (() => {
           item.choices.push(ch);
           cy += rows[i];
         }
-        item.block = col ? { x: COL2_X0, y: top - 1, w: CONTENT.right - COL2_X0, h: h - 1.5 } : { x: 11.5, y: top - 1, w: (compact ? stemX + stemW : CONTENT.right) - 11.5, h: h - 1.5 };
+        item.block = col ? { x: COL2_X0, y: top - 1, w: CONTENT.right - COL2_X0, h: h - 1.5 } : { x: 11.5, y: top - 1, w: (TC ? stemX + stemW : CONTENT.right) - 11.5, h: h - 1.5 };
         return item;
       } });
     });
@@ -414,7 +498,7 @@ const Layout = (() => {
     if (!compact || exam._mcFlow) {
     const spots = placed.map(m => {
       if (y + m.h > CONTENT.bottom) {
-        if (compact && col === 0 && colTop + m.h <= CONTENT.bottom) { col = 1; y = colTop; }
+        if (TC && col === 0 && colTop + m.h <= CONTENT.bottom) { col = 1; y = colTop; }
         else { newPage('mc'); col = 0; colTop = y; }
       }
       const sp = { m, page, col, top: y, colTop };
@@ -422,7 +506,7 @@ const Layout = (() => {
       return sp;
     });
     let mcEnd = y;
-    if (compact && spots.length) {
+    if (TC && spots.length) {
       // last page: balance the two columns (order kept: the first k questions left) so the written answers can follow below
       const last = spots.filter(sp => sp.page === page), top0 = last[0].colTop, avail = CONTENT.bottom - top0;
       const hs = last.map(sp => sp.m.h), tot = hs.reduce((a, b) => a + b, 0);
@@ -449,11 +533,22 @@ const Layout = (() => {
     else if (sas.length && mcs.length) y = y + 2;
     const P_PT = 10.5, P_LH = lh(P_PT);
     // written questions: full width, one per row; each box exactly its lines tall (never stretched)
+    // answer parts (Dec 2026): q.parts = labels such as ["1.","2."] or ["Equation:","Answer:","Units:"]; printed as labeled cells inside the answer box
+    const partLabels = q => (Array.isArray(q.parts) ? q.parts : []).map(t => String(t == null ? '' : t).trim()).filter(Boolean).slice(0, 12);
+    const partGrid = n => { const q0 = n; return q0 <= 3 ? n : n === 4 ? 2 : n <= 6 ? 3 : 4; };
+    const partsNeed = q => { const n = partLabels(q).length; if (!n) return 0; const cols = Math.max(1, Math.min(n, +q.partCols || partGrid(n))); return Math.ceil(n / cols) * 11 + 3; };
+    const partCells = (q, box, inner) => {
+      const lb = partLabels(q), n = lb.length; if (!n) return null;
+      const cols = Math.max(1, Math.min(n, +q.partCols || partGrid(n))), rows = Math.ceil(n / cols), G = 1.5;
+      const x0 = box.x + 1.5, W = box.w - 3 - (inner ? 18 : 0), y0 = box.y + 1.5, H = box.h - 3;
+      const cw = (W - G * (cols - 1)) / cols, ch = (H - G * (rows - 1)) / rows;
+      return lb.map((label, i) => { const r = Math.floor(i / cols), c = i % cols; return { label, r, c, x: x0 + c * (cw + G), y: y0 + r * (ch + G), w: cw, h: ch }; });
+    };
     const measureSA = (q, qi, wTxt) => {
       const uni = exam.uniText === true && !!UNI;
       const lines = q.prompt && q.prompt.trim() && !q.img ? wrap(doc, q.prompt, wTxt, P_PT, 'normal', uni) : (q.img ? [] : ['']);
       const pImgs = [q.img, ...(q.imgs || [])].filter(Boolean).map(im => fitBox(im, wTxt, 90));
-      const boxH = Math.max(1, q.lines || 6) * 8;
+      const boxH = Math.max(Math.max(1, q.lines || 6) * 8, partsNeed(q));
       const promptH = (lines.length ? lines.length * P_LH : 0) + pImgs.reduce((a, f) => a + f.h + 1.2, 0) + 2.0;
       return { q, qi, uni, lines, pImgs, boxH, promptH, h: promptH + boxH + 9 + 3 };
     };
@@ -470,6 +565,7 @@ const Layout = (() => {
       };
       if (half) { item.col = col; item.numX = 29.5 + ox; }
       if (pImgs.length) { let iy = top + lines.length * P_LH + 0.4; item.prompt.imgs = pImgs.map(f => { const r = { x: sx, y: iy, w: f.w, h: f.h }; iy += f.h + 1.2; return r; }); }
+      { const pc = partCells(q, box, false); if (pc) item.parts = pc; }
       L.sa.push(item);
     };
     if (compact || exam.noCover) {
@@ -484,7 +580,7 @@ const Layout = (() => {
         // boxes with printed rows need room for about 7 mm per writing line
         const LWm = CONTENT.right - stemX - 24;
         const slots = (q.fillCols === 2 && (q.fill || []).length >= 4 ? 0.5 : 1) * (q.fill || []).filter(r => r && typeof r.t === 'string').reduce((a, r) => a + Math.max(1, r.t ? wrap(doc, r.t, LWm * 0.7, 9.5, 'bold', uni).length : 1) + (minB <= 10 ? 0 : Math.max(1, Math.min(4, r.lines | 0 || 1)) - 1), 0);
-        const sz = Math.max(1, Math.min(3, +q.size || 2)), minBox = Math.max(minB * (sz === 3 ? 1.5 : sz === 1 ? 0.8 : 1), slots ? 3 + slots * (minB <= 10 ? 6.0 : minB <= 12 ? 4.8 : minB < MINBOX ? 5.4 : 6.4) : 0);
+        const sz = Math.max(1, Math.min(3, +q.size || 2)), minBox0 = Math.max(minB * (sz === 3 ? 1.5 : sz === 1 ? 0.8 : 1), slots ? 3 + slots * (minB <= 10 ? 6.0 : minB <= 12 ? 4.8 : minB < MINBOX ? 5.4 : 6.4) : 0), minBox = partLabels(q).length ? Math.max(minBox0, partsNeed(q) + 4) : minBox0;
         return { q, qi, lines, pImgs, promptH, minBox, need: promptH + minBox + GAP };
       };
       // groups of five (a whole-page question stands alone); in each group pictures, then the empty room, shrink until all five fit on the page
@@ -581,6 +677,7 @@ const Layout = (() => {
             RY[c] = ry + x.slots * pitch; return row;
           });
         }
+        { const pc = partCells(q, box, true); if (pc) item.parts = pc; }
         L.sa.push(item);
         });
       });
@@ -667,7 +764,9 @@ const Layout = (() => {
     codeCells().forEach((c, i) => { if (bits[i]) doc.rect(c.x - CODE.cell / 2, c.y - CODE.cell / 2, CODE.cell, CODE.cell, 'F'); });
     doc.setTextColor(90); doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
     doc.text(`Page ${pageNo} of ${L.pageCount}`, CONTENT.left, PAGE.h - 13.2);
-    if (pageNo > 1) {
+    if (pageNo > 1 && L.style === 2) {
+      doc.setDrawColor(0); doc.setLineWidth(0.4); doc.line(CONTENT.left, 25.6, CONTENT.right, 25.6);   // style 2: only a black rule; no title, no Name
+    } else if (pageNo > 1) {
       doc.setTextColor(40); doc.setFontSize(9); doc.setFont('helvetica', 'bold');
       const head = U.pdfText([exam.title, exam.course].filter(Boolean).join('  |  ')).slice(0, 80);
       doc.text(head, CONTENT.left, 23.2);
@@ -704,7 +803,7 @@ const Layout = (() => {
     for (let p = 1; p <= L.pageCount; p++) {
       if (p > 1) doc.addPage('letter', 'portrait');
       drawFrame(doc, L, exam, p);
-      if (p === 1) { if (L.cover.compact) drawHead(doc, L, exam, key); else drawCover(doc, L, exam, key); }
+      if (p === 1) { if (L.cover.compact) drawHead(doc, L, exam, key); else if (L.style === 2) drawCover2(doc, L, exam, key); else drawCover(doc, L, exam, key); }
       const mcById = {}; (exam.mc || []).forEach(q => { mcById[q.id] = q; });
       const pic = (im, r, alias) => { if (im && im.src && r) { try { doc.addImage(im.src, imgFmt(im.src), r.x, r.y, r.w, r.h, alias); } catch (e) { console.error('image', alias, e); } } };
       L.mc.filter(q => q.page === p).forEach(q => {
@@ -747,6 +846,11 @@ const Layout = (() => {
         doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(90);
         doc.setDrawColor(60); doc.setLineWidth(0.3);
         doc.rect(s.box.x, s.box.y, s.box.w, s.box.h, 'S');
+        if (s.parts) {
+          doc.setDrawColor(150); doc.setLineWidth(0.2);
+          s.parts.forEach(c => { doc.rect(c.x, c.y, c.w, c.h, 'S'); doc.setFont('helvetica', 'bold'); doc.setFontSize(7.5); doc.setTextColor(70); doc.text(U.pdfText(c.label), c.x + 1.2, c.y + 3.2); });
+          doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(90); doc.setDrawColor(60); doc.setLineWidth(0.3);
+        }
         const sb = s.scoreBox;
         if (s.inner) {
           // points box inside the answer box (top right): "pts" and "/ max"
@@ -879,11 +983,56 @@ const Layout = (() => {
     doc.text('Do not write on the black squares or the small code squares at the top of each page.', CONTENT.left, 252);
   }
 
+  // style 2 cover: minimal. School, course, teacher, title, version, Name, Date (blank), Student ID grid (if any), score box, one short line.
+  function drawCover2(doc, L, exam, key) {
+    const C = L.cover;
+    doc.setTextColor(15); doc.setFont('helvetica', 'bold'); doc.setFontSize(15);
+    doc.text(U.pdfText(exam.school || ''), PAGE.w / 2, 31, { align: 'center', maxWidth: 170 });
+    doc.setTextColor(30); doc.setFont('helvetica', 'normal'); doc.setFontSize(11.5);
+    doc.text(U.pdfText([exam.course, exam.teacher].filter(Boolean).join('   |   ')), PAGE.w / 2, 38.5, { align: 'center', maxWidth: 170 });
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(0);
+    const title = U.pdfText(exam.title || 'Exam') + (key ? '  (ANSWER KEY)' : '');
+    let tsz = 19, tl;
+    for (; tsz >= 12; tsz -= 1) { doc.setFontSize(tsz); tl = doc.splitTextToSize(title, 175); if (tl.length === 1 || (tl.length === 2 && tsz <= 16)) break; }
+    doc.setFontSize(tsz); tl = tl.slice(0, 2);
+    const tlh = tsz * PTMM * 1.15;
+    tl.forEach((ln, i) => doc.text(ln, PAGE.w / 2, (tl.length === 1 ? 50 : 46.2) + i * tlh, { align: 'center' }));
+    if (exam.version) { doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(40); doc.text('Version ' + U.pdfText(exam.version), PAGE.w / 2, 58, { align: 'center' }); }
+    doc.setDrawColor(0); doc.setLineWidth(0.5); doc.line(CONTENT.left, 63, CONTENT.right, 63);
+    // name and date lines
+    const n = C.name;
+    doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+    doc.text('Name', n.x, n.y + n.h - 1.4);
+    doc.setDrawColor(0); doc.setLineWidth(0.35); doc.line(n.x + 14, n.y + n.h - 0.6, n.x + n.w, n.y + n.h - 0.6);
+    const dy = n.y + n.h + 13;
+    doc.text('Date', n.x, dy);
+    doc.line(n.x + 14, dy + 0.8, n.x + 70, dy + 0.8);
+    // score box
+    const sb = C.score, total = (exam.mc || []).reduce((a, q) => a + (+q.points || 0), 0) + (exam.sa || []).reduce((a, q) => a + (+q.max || 0), 0);
+    doc.setFontSize(11); doc.text('Score', sb.x, sb.y - 1.8);
+    doc.setLineWidth(0.35); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(60);
+    doc.text('/ ' + U.fmt(total), sb.x + sb.w - 2, sb.y + sb.h - 2, { align: 'right' });
+    // student ID grid
+    if (C.id.cols.length) {
+      doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
+      doc.text('Student ID', C.idBox.x, C.idBox.y - 1.6);
+      doc.setDrawColor(90); doc.setLineWidth(0.25); doc.rect(C.idBox.x, C.idBox.y, C.idBox.w, C.idBox.h, 'S');
+      C.id.cols.forEach(col => {
+        doc.setDrawColor(90); doc.setLineWidth(0.25);
+        doc.rect(col.write.x, col.write.y, col.write.w, col.write.h, 'S');
+        col.bubbles.forEach(b => bubble(doc, b.x, b.y, C.id.r, b.d, false));
+      });
+    }
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(40);
+    doc.text(C.id.cols.length ? 'Write your ID and fill one bubble per digit. Fill one bubble per answer.' : 'Fill one bubble per answer. Write written answers inside the boxes.', CONTENT.left, 252);
+  }
+
   // homework / quiz page 1: title, date, version; name and score; flat student ID grid
   function drawHead(doc, L, exam, key) {
-    const C = L.cover;
+    const C = L.cover, S2 = L.style === 2, RULE = S2 ? 0 : 190;
     doc.setTextColor(15); doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
-    const meta = [exam.date ? 'Date: ' + exam.date : 'Date ____________', exam.version ? 'Version ' + exam.version : ''].filter(Boolean).join('     ');
+    const meta = [S2 || !exam.date ? 'Date ____________' : 'Date: ' + exam.date, exam.version ? 'Version ' + exam.version : ''].filter(Boolean).join('     ');
     doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
     const metaW = meta ? doc.getTextWidth(U.pdfText(meta)) + 6 : 0;
     doc.setFont('helvetica', 'bold'); doc.setFontSize(13);
@@ -917,10 +1066,10 @@ const Layout = (() => {
       doc.setDrawColor(60); doc.setLineWidth(0.35);
       if (C.idCells) C.idCells.forEach(c => doc.rect(c.x, c.y, c.w, c.h, 'S')); else doc.rect(T.x, T.y, T.w, T.h, 'S');
       doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(110);
-      doc.setDrawColor(190); doc.setLineWidth(0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end);
+      doc.setDrawColor(RULE); doc.setLineWidth(S2 ? 0.4 : 0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end);
       return;
     }
-    if (C.id && C.id.none) { doc.setDrawColor(190); doc.setLineWidth(0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end); return; }
+    if (C.id && C.id.none) { doc.setDrawColor(RULE); doc.setLineWidth(S2 ? 0.4 : 0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end); return; }
     // student ID: one row of bubbles per digit
     const B = C.idBox;
     doc.setTextColor(30); doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5);
@@ -935,7 +1084,7 @@ const Layout = (() => {
       doc.rect(col.write.x, col.write.y, col.write.w, col.write.h, 'S');
       col.bubbles.forEach(b => bubble(doc, b.x, b.y, C.id.r, b.d, false));
     });
-    doc.setDrawColor(190); doc.setLineWidth(0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end);
+    doc.setDrawColor(RULE); doc.setLineWidth(S2 ? 0.4 : 0.25); doc.line(CONTENT.left, C.end, CONTENT.right, C.end);
   }
 
   function defaultInstructions(exam) {
@@ -952,5 +1101,5 @@ const Layout = (() => {
   // pages that are printed but never graded (kept cover art, reference pages): a student may hand them in or not
   function ungradedPage(L, p) { const pg = (L.pages || []).find(x => x.no === p); return !!pg && (pg.kind === 'ref' || pg.kind === 'extra'); }
 
-  return { PAGE, DPI, PX, RW, RH, MK, MARKERS, CODE, SAFE, CONTENT, BUB_R, LETTERS, compute, buildPDF, preflight, codeBits, decodeBits, codeCells, examHash, mm2px, px2mm, loadFont, needsUni, ungradedPage, kindOf, isCompact, KINDS, fontReady: () => !!UNI, runsOf, hasMarkup };
+  return { prepareMath, mathPreview, makeVersion, versionRoot, PAGE, DPI, PX, RW, RH, MK, MARKERS, CODE, SAFE, CONTENT, BUB_R, LETTERS, compute, buildPDF, preflight, codeBits, decodeBits, codeCells, examHash, mm2px, px2mm, loadFont, needsUni, ungradedPage, kindOf, isCompact, KINDS, fontReady: () => !!UNI, runsOf, hasMarkup };
 })();
