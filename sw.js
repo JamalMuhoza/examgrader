@@ -1,5 +1,5 @@
 /* Exam Tool service worker: offline cache for the app shell and the CDN libraries */
-const VERSION = 'examgrader-v24';
+const VERSION = 'examgrader-v25';
 const SHELL = [
   './', './index.html', './style.css', './manifest.webmanifest',
   './js/util.js', './js/db.js', './js/auth.js', './js/layout.js', './js/cv.js', './js/annot.js', './js/grade.js', './js/export.js', './js/sync.js', './js/ai.js', './js/pdfsrc.js', './js/maker.js', './js/app.js', './js/eglib.js', './templates/exam-template-base.docx',
@@ -10,7 +10,8 @@ const CDN = [
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
   'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
-  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js'
+  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/mathjax/3.2.2/es5/tex-svg.min.js'
 ];
 
 self.addEventListener('install', ev => {

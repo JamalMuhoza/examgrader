@@ -319,3 +319,44 @@ body.locked .topbar, body.locked #nav, body.locked #view, body.locked #aiq, body
 .badge.newer { background: var(--warn-bg); color: #8a5a00; }
 .examcard .row.wrap { justify-content: flex-end; }
 .examtools { margin: 0 0 12px; }
+
+/* v25: grading screen (key for graders, ink tools, re-run boxes, one-paper view), results colors, grading guide */
+.keyfor { padding: 8px 12px; margin: 8px 0; }
+.keyfor summary { cursor: pointer; font-weight: 650; }
+.keybody { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.keyline { overflow-wrap: anywhere; white-space: pre-wrap; }
+.guidetext { white-space: pre-wrap; margin-top: 2px; }
+.keyimg { width: 100%; max-width: 620px; height: auto; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+.seg .btn.primary { color: #fff; }
+.inkcanvas.erasing { cursor: cell; }
+.inkrow { margin: 4px 0; }
+.crossbox { margin: 4px 0; }
+.crosstext, .instr { flex: 1 1 280px; min-width: 0; }
+.rerunbox { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.aifeedback { overflow-wrap: anywhere; }
+.rerunmsg, #taMsg, #taRerunMsg { color: var(--muted); }
+.block { display: block; margin-top: 6px; }
+.guidearea { width: 100%; font-family: inherit; font-size: 14px; line-height: 1.45; }
+#guideRow { margin-top: 8px; }
+#guideBox { margin-top: 6px; }
+#guideStatus { align-self: center; }
+.sacell { text-align: center; min-width: 64px; }
+.sacell .srcbtn { text-decoration: none; display: inline-flex; flex-direction: column; align-items: center; line-height: 1.2; font-weight: 650; }
+.srcmini { font-size: 10.5px; font-weight: 500; opacity: .85; }
+.legend { align-items: center; gap: 6px 12px; margin: 4px 0; }
+.legendbar { display: inline-block; width: 120px; height: 12px; border: 1px solid var(--line); border-radius: 3px; background: linear-gradient(to right, rgb(255,255,255), rgb(0,100,52)); }
+.extraIn { width: 64px; padding: 3px 5px; }
+.curvecell { text-align: center; }
+#dlOne { max-width: 100%; min-width: 0; }
+#dlOne label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
+#dlOne select { max-width: 100%; min-width: 0; }
+
+/* v25 part 2: pictures, math, versions, bundle */
+.mathprev { vertical-align: middle; max-width: 100%; margin: 0 2px; }
+.sa-mathprev:empty { display: none; }
+.picbtn { cursor: pointer; }
+.choice .picbtn, .choice .btn { flex: 0 0 auto; }
+.keyonfile { margin: 4px 0 8px; font-weight: 600; }
+.verrow { margin: 4px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+#tplCardBundle label.tplfield.wide { display: block; margin: 6px 0; }
+#tplCardBundle textarea { width: 100%; }
