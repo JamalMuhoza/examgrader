@@ -23,16 +23,25 @@ const DB = (() => {
         }
         if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'k' });
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        // the browser can remove this database while the page is open (storage cleanup): forget the dead connection and tell the app
+        const lost = () => { dbp = null; try { window.dispatchEvent(new Event('eg-db-lost')); } catch (e) { } };
+        db.onclose = lost;
+        db.onversionchange = () => { try { db.close(); } catch (e) { } lost(); };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error);
     });
     return dbp;
   }
 
-  async function tx(store, mode, fn) {
+  async function tx(store, mode, fn, retry = true) {
     const db = await open();
+    let t;
+    try { t = db.transaction(store, mode); }
+    catch (e) { if (retry && e && e.name === 'InvalidStateError') { dbp = null; return tx(store, mode, fn, false); } throw e; }
     return new Promise((resolve, reject) => {
-      const t = db.transaction(store, mode);
       const s = t.objectStore(store);
       let out;
       Promise.resolve(fn(s)).then(v => { out = v; });

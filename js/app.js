@@ -22,6 +22,12 @@
 
   // ---------------- boot ----------------
   async function boot() {
+    // keep this site's saved exams safe from the browser's automatic storage cleanup
+    try { if (navigator.storage && navigator.storage.persist && !(await navigator.storage.persisted())) await navigator.storage.persist(); } catch (e) { }
+    window.addEventListener('eg-db-lost', () => {
+      U.toast('This browser removed the Exam Tool\'s saved copy. Reloading it from Google Drive now.', 'bad');
+      setTimeout(() => location.reload(), 2500);
+    });
     await Layout.loadFont();   // Unicode text font: loaded before any layout is computed so page geometry never changes later
     S.settings = Object.assign({}, DEFAULT_SETTINGS, await DB.getKV('settings', {}));
     S.settings.omr = Object.assign({}, CV.DEFAULT_TH, S.settings.omr || {});
@@ -3375,9 +3381,10 @@
       el('label', { class: 'small' }, autoAp, ' Auto-approve when no flags'),
       el('p', { class: 'small muted' }, 'When on, a student is approved automatically as soon as everything is graded and nothing needs attention (no unclear bubbles, ID or page problems, low-confidence or illegible TA #1 grades). Approval generates the PDFs and gradebooks and saves them to Google Drive if it is set up. Off by default.')));
     const est = await DB.estimate();
+    let kept = null; try { kept = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : null; } catch (e) { }
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Data and backup'),
       el('p', { class: 'small muted', id: 'backupNote' }, 'Exams save to this device and to your Google Drive automatically. Scan images stay on this device (the Drive copy has the exam, scores, marks and comments); "Export backup (with scans)" keeps the images too.'),
-      el('p', { class: 'small muted' }, est ? `Storage used: ${(est.usage / 1048576).toFixed(1)} MB of ${(est.quota / 1048576).toFixed(0)} MB available to this site.` : 'Storage estimate unavailable.'),
+      el('p', { class: 'small muted' }, est ? `Storage used: ${(est.usage / 1048576).toFixed(1)} MB of ${(est.quota / 1048576).toFixed(0)} MB available to this site.` : 'Storage estimate unavailable.', kept === true ? ' Protected from the browser\'s automatic cleanup.' : kept === false ? ' Not yet protected from the browser\'s automatic cleanup: install the Exam Tool as an app (install icon in the address bar) so Chrome keeps it.' : ''),
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn', id: 'btnBackup', onclick: () => exportBackup(true) }, 'Export backup (with scans)'),
         el('button', { class: 'btn', onclick: () => exportBackup(false) }, 'Export backup (no scans)'),
