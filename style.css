@@ -329,6 +329,7 @@ body.locked .topbar, body.locked #nav, body.locked #view, body.locked #aiq, body
 .keyimg { width: 100%; max-width: 620px; height: auto; border: 1px solid var(--line); border-radius: 4px; background: #fff; }
 .seg .btn.primary { color: #fff; }
 .inkcanvas.erasing { cursor: cell; }
+.inkcanvas.moving { cursor: move; }
 .inkrow { margin: 4px 0; }
 .crossbox { margin: 4px 0; }
 .crosstext, .instr { flex: 1 1 280px; min-width: 0; }
