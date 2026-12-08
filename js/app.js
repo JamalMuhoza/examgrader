@@ -226,7 +226,7 @@
   // "Exam 4 - Biochemistry I - Fall 2026": the name of the class PDF and the gradebooks
   function examFull(exam) { return U.safeName([(exam.title || 'Exam') + (exam.versionOf && exam.version ? ' (Version ' + exam.version + ')' : ''), exam.course, termOf(exam)].map(x => String(x || '').trim()).filter(Boolean).join(' - ')); }
   // student PDF: "Jane Doe - Exam 4 - Biochemistry I - Fall 2026 (87.5%)"
-  function studentFile(exam, g) { return U.safeName(`${g.name || g.id || 'student'} - ${examFull(exam)} (${U.fmt(g.pct)}%)`); }
+  function studentFile(exam, g) { return U.safeName(`${g.name || g.id || 'student'} - ${examFull(exam)} (${U.fmt(g.total)} of ${U.fmt(g.max)})`); }
   const nameKey = t => String(t || '').trim().toLowerCase().replace(/\s+/g, ' ');
   // position of a student in the exam roster (the class roster order); students not on the roster come last
   function rosterOrder(exam) {
@@ -249,7 +249,9 @@
     g.curve = curveOf(exam, stu);
     g.email = rosterEmail(exam, g);
     g.rawTotal = g.total;
-    if (g.curve) { g.total = Math.round((g.total + g.curve) * 100) / 100; g.pct = g.max ? Math.round((g.total / g.max) * 1000) / 10 : 0; }
+    // totals are whole or half points, rounded up to the next half (32.24 -> 32.5, 32.8 -> 33)
+    g.total = Math.ceil(((g.total || 0) + (g.curve || 0)) * 2 - 1e-6) / 2;
+    g.pct = g.max ? Math.round((g.total / g.max) * 1000) / 10 : 0;
     return g;
   }
   // students in roster order, then the ones not on the roster (by name, then ID, then scan order)
@@ -406,7 +408,7 @@
       return row;
     });
     const sheets = [{ name: 'All exams', header, rows, scale: h => h === 'Average %' || / %$/.test(h),
-      footer: [['Colour scale on the percent columns (Excel conditional formatting): green = high, yellow = 50, red = low. Average % is the mean of the exams a student has.']] }];
+      footer: [['Colour scale on the percent columns (Excel conditional formatting): red = lowest, yellow = middle, dark green = highest. Average % is the mean of the exams a student has.']] }];
     parts.forEach(p => { const { header: hh, rows: rr } = gradebookOf(p.exam, p.graded); sheets.push({ name: p.label, header: hh, rows: rr, scale: h => h === GB_PCT }); });
     return sheets;
   }
@@ -2478,7 +2480,7 @@
     const im = await imgOf(scan);
     const PX = Layout.PX, R = lq.region;
     const cv = CV.canvasOf(Math.round(R.w * PX), Math.round(R.h * PX));
-    cv.className = 'inkcanvas' + (GS.tool === 'erase' ? ' erasing' : '');
+    cv.className = 'inkcanvas' + (GS.tool === 'erase' ? ' erasing' : '') + (GS.tool === 'move' ? ' moving' : '');
     card.appendChild(cv);
     stu.sa = stu.sa || {}; stu.ink = stu.ink || {};
     const sa = stu.sa[q.id] = stu.sa[q.id] || { pts: null, comments: [], note: '' };
@@ -2515,43 +2517,80 @@
       const r = cv.getBoundingClientRect();
       return [R.x * PX + (ev.clientX - r.left) / r.width * cv.width, R.y * PX + (ev.clientY - r.top) / r.height * cv.height];
     };
-    // what is under a point (page px): a stamp or its text, a pen stroke, or the written comment
+    // what is under a point (page px): a mark, the words of a mark, a pen stroke, or the written comment (as last drawn)
+    const placedNow = () => Annot.PLACED.get(stu.id + ':' + lq.page) || {};
     const hitTest = p => {
       let best = null, bd = 1e9;
       const consider = (what, d) => { if (d < bd) { bd = d; best = what; } };
+      const P = placedNow();
+      const inR = r => r && p[0] >= r.x - PX && p[0] <= r.x + r.w + PX && p[1] >= r.y - PX && p[1] <= r.y + r.h + PX;
       for (const k of inkOf(lq.page)) {
         if (k.q !== q.id) continue;
-        if (k.type === 'check' || k.type === 'cross') {
-          const d = Math.hypot(p[0] - (k.x - 2.4 * PX), p[1] - (k.y - 0.5 * PX)) / PX;
-          if (d <= 6) consider({ item: k }, d);
-          if (k.text) { const x1 = k.x - 3 * PX, x0 = x1 - (k.tw || 60 * PX) - PX, y0 = k.y - 5 * PX, y1 = k.y + 13 * PX; if (p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) consider({ item: k }, 0.5); }
+        if (k.type === 'check' || k.type === 'cross' || k.type === 'note') {
+          const rec = P[k.id] || {};
+          const m = rec.mark || (k.type !== 'note' ? { x: k.x, y: k.y } : null);
+          if (m) { const d = Math.hypot(p[0] - m.x, p[1] - m.y) / PX; if (d <= 5) consider({ item: k, part: 'mark' }, d); }
+          if (k.text && inR(rec.text)) consider({ item: k, part: 'text' }, 0.5);
         } else if (k.pts && k.pts.length) {
           let d = 1e9;
           if (k.pts.length === 1) d = Math.hypot(p[0] - k.pts[0][0], p[1] - k.pts[0][1]);
           for (let i = 1; i < k.pts.length; i++) d = Math.min(d, segDist(p, k.pts[i - 1], k.pts[i]));
-          if (d / PX <= 3) consider({ item: k }, d / PX + 1);
+          if (d / PX <= 3) consider({ item: k, part: 'pen' }, d / PX + 1);
         }
       }
-      if (!best && (sa.comments.length || sa.note) && lq.comment) {
-        const c = lq.comment;
-        if (p[0] >= (c.x - 1) * PX && p[0] <= (c.x + c.w + 1) * PX && p[1] >= (c.y - 1) * PX && p[1] <= (c.y + Math.max(c.h, 9) + 1) * PX) best = { text: true };
-      }
+      if (!best && (sa.comments.length || sa.note) && inR(P['c:' + q.id])) best = { text: true };
       return best;
     };
+    const snap = k => ({ k, before: { type: k.type, x: k.x, y: k.y, tx: k.tx, ty: k.ty, moved: k.moved, text: k.text } });
+    // the eraser takes away only what is under it: the words of a cross, or the mark (its words stay), or one pen stroke, or the comment
     const erase = async p => {
       const hit = hitTest(p);
       if (!hit) return;
-      if (hit.item) { takeOut([hit.item]); pushUndo({ rem: [{ page: lq.page, k: hit.item }] }); }
-      else { pushUndo({ text: { comments: sa.comments.slice(), note: sa.note || '' } }); sa.comments = []; sa.note = ''; drawChips(); note.value = ''; }
+      if (hit.item && hit.part === 'text') {
+        const k = hit.item, ss = snap(k);
+        if (k.type === 'note') { takeOut([k]); pushUndo({ rem: [{ page: lq.page, k }] }); }
+        else { k.text = ''; pushUndo({ patch: [ss] }); }
+      } else if (hit.item && hit.part === 'mark' && hit.item.text) {
+        const k = hit.item, ss = snap(k), rec = placedNow()[k.id] || {};
+        if (rec.text && (k.tx === undefined || k.tx === null)) { k.tx = rec.text.x; k.ty = rec.text.y; }
+        k.type = 'note'; pushUndo({ patch: [ss] });
+      } else if (hit.item) { takeOut([hit.item]); pushUndo({ rem: [{ page: lq.page, k: hit.item }] }); }
+      else { pushUndo({ text: { comments: sa.comments.slice(), note: sa.note || '', cpos: sa.cpos } }); sa.comments = []; sa.note = ''; drawChips(); note.value = ''; }
       await save();
+    };
+    // the Move tool: drag a mark, the words of a mark, or the comment to another place
+    let drag = null, dragRaf = 0;
+    const startMove = p => {
+      const hit = hitTest(p); if (!hit || hit.part === 'pen') return;
+      const P = placedNow();
+      if (hit.text) { const r0 = P['c:' + q.id]; drag = { comment: true, p0: p, before: sa.cpos, base: sa.cpos || (r0 ? { x: r0.x, y: r0.y } : null) }; if (!drag.base) drag = null; return; }
+      const k = hit.item, rec = P[k.id] || {};
+      if (hit.part === 'text') { const t = rec.text; if (!t) return; drag = { k, part: 'text', p0: p, ss: snap(k), base: { x: k.tx ?? t.x, y: k.ty ?? t.y } }; }
+      else { const m = rec.mark || { x: k.x, y: k.y }; drag = { k, part: 'mark', p0: p, ss: snap(k), base: { x: m.x, y: m.y }, tbase: rec.text && (k.tx === undefined || k.tx === null) ? { x: rec.text.x, y: rec.text.y } : null }; }
+    };
+    const moveTo = p => {
+      if (!drag) return;
+      const dx = p[0] - drag.p0[0], dy = p[1] - drag.p0[1];
+      if (drag.comment) sa.cpos = { x: drag.base.x + dx, y: drag.base.y + dy };
+      else if (drag.part === 'text') { drag.k.tx = drag.base.x + dx; drag.k.ty = drag.base.y + dy; }
+      else { drag.k.x = drag.base.x + dx; drag.k.y = drag.base.y + dy; drag.k.moved = true; if (drag.tbase) { drag.k.tx = drag.tbase.x; drag.k.ty = drag.tbase.y; } }
+      if (!dragRaf) dragRaf = requestAnimationFrame(async () => { dragRaf = 0; await redraw(); });
+    };
+    const endMove = async () => {
+      if (!drag) return;
+      if (drag.comment) pushUndo({ text: { comments: sa.comments.slice(), note: sa.note || '', cpos: drag.before } }); else pushUndo({ patch: [drag.ss] });
+      drag = null; await saveStudent(stu); markSaved(); await redraw();   // moving a mark does not change the grade or who graded it
     };
     cv.addEventListener('pointerdown', ev => {
       ev.preventDefault();
       const p = toPage(ev);
       if (GS.tool === 'erase') { erase(p); return; }
+      if (GS.tool === 'move') { cv.setPointerCapture(ev.pointerId); startMove(p); return; }
       cv.setPointerCapture(ev.pointerId);
       cur = { id: uid('k'), type: 'pen', pts: [p], w: 3, q: q.id };
     });
+    cv.addEventListener('pointermove', ev => { if (drag) moveTo(toPage(ev)); });
+    cv.addEventListener('pointerup', () => { if (drag) endMove(); });
     cv.addEventListener('pointermove', ev => {
       if (!cur) return;
       const p = toPage(ev); const lp = cur.pts[cur.pts.length - 1];
@@ -2585,7 +2624,8 @@
       }
       (a.add || []).forEach(id => { const ink = inkOf(lq.page), i = ink.findIndex(k => k.id === id); if (i >= 0) ink.splice(i, 1); });
       (a.rem || []).forEach(r => inkOf(r.page).push(r.k));
-      if (a.text) { sa.comments = a.text.comments; sa.note = a.text.note; drawChips(); note.value = sa.note; }
+      (a.patch || []).forEach(pt => { Object.entries(pt.before).forEach(([f, v]) => { if (v === undefined) delete pt.k[f]; else pt.k[f] = v; }); });
+      if (a.text) { sa.comments = a.text.comments; sa.note = a.text.note; if (a.text.cpos === undefined) delete sa.cpos; else sa.cpos = a.text.cpos; drawChips(); note.value = sa.note; }
       await save();
     };
     // tools row: Check, Cross, Pen, Eraser, Undo, Clear ink (no pop-ups)
@@ -2597,7 +2637,7 @@
     const setTool = t => {
       GS.tool = t;
       $$('.toolbtn').forEach(b => b.classList.toggle('primary', b.dataset.tool === GS.tool));
-      $$('.inkcanvas').forEach(c => c.classList.toggle('erasing', GS.tool === 'erase'));
+      $$('.inkcanvas').forEach(c => { c.classList.toggle('erasing', GS.tool === 'erase'); c.classList.toggle('moving', GS.tool === 'move'); });
     };
     const tb = (t, label, fn) => el('button', { class: 'btn small toolbtn' + (GS.tool === t ? ' primary' : ''), 'data-tool': t, onclick: fn }, label);
     const inkRow = el('div', { class: 'row wrap inkrow' },
@@ -2605,6 +2645,7 @@
       el('button', { class: 'btn small stampbtn', 'data-stamp': 'cross', title: 'Cross at the top right of the answer box, with a word or two of what was wrong', onclick: () => { crossBox.classList.remove('hidden'); crossIn.focus(); } }, 'Cross'),
       tb('pen', 'Pen', () => setTool('pen')),
       tb('erase', 'Eraser', () => setTool('erase')),
+      tb('move', 'Move', () => setTool('move')),
       el('button', { class: 'btn small', 'data-act': 'undo', onclick: undo }, 'Undo'),
       el('button', { class: 'btn small', 'data-act': 'clear', onclick: async () => {
         const mine = inkOf(lq.page).filter(k => k.q === q.id);
@@ -2915,12 +2956,12 @@
   async function viewResults(v) {
     v.appendChild(el('h2', {}, 'Results'));
     if (!S.students.length) { v.appendChild(el('div', { class: 'card' }, 'No students scanned yet.')); return; }
+    v.appendChild(curveCard());
     if (S.exam.sa.length) {
       const say = el('span', { class: 'small', id: 'taMsg', role: 'status' });
       v.appendChild(el('div', { class: 'card row wrap', id: 'taCard' }, el('button', { class: 'btn primary', id: 'btnGradeTA', onclick: () => startTA(say) }, 'Grade written answers with TA #1'),
         el('span', { class: 'small muted' }, 'TA #1 does not start by itself. It grades the written answers that have no grade yet.'), say));
     }
-    v.appendChild(curveCard());
     const vc = await versionsCard(); if (vc) v.appendChild(vc);
     v.appendChild(el('div', { id: 'dashWrap' }));
     v.appendChild(el('div', { class: 'card', id: 'approveCard' },
@@ -2975,10 +3016,18 @@
     const e = S.exam;
     const add = el('input', { type: 'number', step: 0.5, id: 'curveAdd', class: 'narrow', 'aria-label': 'Points added to every student' });
     add.value = e.curve && e.curve.add ? e.curve.add : 0;
-    add.onchange = () => setCurve(() => { e.curve = Object.assign({}, e.curve, { add: Math.round((+add.value || 0) * 100) / 100 }); });
-    return el('div', { class: 'card', id: 'curveCard' }, el('h3', {}, 'Curve / extra points'),
-      el('p', { class: 'small muted' }, 'Points added to every student, and extra points for single students (the Extra column below). Both are shown as columns and counted in the total, the percent, the PDFs and the gradebooks.'),
-      el('div', { class: 'row wrap' }, field('Add to every student (points)', add)));
+    const msg = el('span', { class: 'small', role: 'status' });
+    // the class curve applies to every version of this exam (A, B, ...) at once
+    const apply = async () => {
+      const n = Math.round((+add.value || 0) * 100) / 100, root = Layout.versionRoot(e);
+      for (const x of S.exams.filter(x => x.id !== e.id && Layout.versionRoot(x) === root)) { x.curve = Object.assign({}, x.curve, { add: n }); x.updated = Date.now(); await DB.put('exams', x); }
+      await setCurve(() => { e.curve = Object.assign({}, e.curve, { add: n }); });
+      msg.textContent = n ? `${n > 0 ? '+' : ''}${U.fmt(n)} points added to every student.` : 'No class points added.';
+    };
+    add.onkeydown = ev => { if (ev.key === 'Enter') { ev.preventDefault(); apply(); } };
+    return el('div', { class: 'card', id: 'curveCard' }, el('h3', {}, 'Curve or extra credit for the whole class'),
+      el('p', { class: 'small muted' }, 'Points added to every student in the class at once (all versions of this exam). Extra points for one student go in the Extra column below.'),
+      el('div', { class: 'row wrap' }, field('Points for every student', add), el('button', { class: 'btn primary', id: 'btnCurveApply', onclick: apply }, 'Apply to the whole class'), msg));
   }
   async function setCurve(change, stu) {
     change();
@@ -3000,14 +3049,14 @@
     const graded = sortedGraded();
     const studs = graded.map(x => x.stu);
     box.innerHTML = '';
-    const tot = graded.map(x => x.g.pct).sort((a, b) => a - b);
+    const tot = graded.map(x => x.g.total).sort((a, b) => a - b), MX = graded.length ? graded[0].g.max : 0, of = v => `${U.fmt(Math.round(v * 10) / 10)}/${U.fmt(MX)}`;
     const mean = tot.reduce((a, b) => a + b, 0) / tot.length;
     const med = tot.length % 2 ? tot[(tot.length - 1) / 2] : (tot[tot.length / 2 - 1] + tot[tot.length / 2]) / 2;
     const nApproved = graded.filter(x => x.g.approved).length;
     const nAttn = graded.filter(x => x.g.attention).length;
     box.appendChild(el('div', { class: 'card stats' },
-      stat('Students', graded.length), stat('Mean', U.fmt(mean) + '%'), stat('Median', U.fmt(med) + '%'),
-      stat('High', U.fmt(tot[tot.length - 1]) + '%'), stat('Low', U.fmt(tot[0]) + '%'), stat('Need attention', nAttn), stat('Approved', `${nApproved} / ${graded.length}`)));
+      stat('Students', graded.length), stat('Mean', of(mean)), stat('Median', of(med)),
+      stat('High', of(tot[tot.length - 1])), stat('Low', of(tot[0])), stat('Need attention', nAttn), stat('Approved', `${nApproved} / ${graded.length}`)));
     // needs attention
     const items = [];
     graded.forEach(({ stu, g }) => {
@@ -3041,7 +3090,7 @@
       return { bg: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`, fg: light > dark ? '#ffffff' : '#1d2b26' };
     };
     const tbl = el('table', { class: 'gradebook', id: 'gradebook' },
-      el('thead', {}, el('tr', {}, ['#', 'ID', 'Name', 'MC', 'Written', 'Curve', 'Extra', 'Total', '%', 'Flags', 'Status', ...e.sa.map((q, i) => 'SA' + (i + 1)), ''].map(h => el('th', {}, h)))),
+      el('thead', {}, el('tr', {}, ['#', 'ID', 'Name', 'MC', 'Written', 'Curve', 'Extra', 'Total', 'Flags', 'Status', ...e.sa.map((q, i) => 'SA' + (i + 1)), ''].map(h => el('th', {}, h)))),
       el('tbody', {}, graded.map((x, i) => {
         const g = x.g;
         const extra = el('input', { type: 'number', step: 0.5, class: 'extraIn', 'aria-label': 'Extra points for this student', value: x.stu.extra ? x.stu.extra : '' });
@@ -3050,7 +3099,7 @@
           el('td', {}, i + 1), el('td', {}, g.id), el('td', {}, g.name),
           el('td', {}, `${U.fmt(g.mcTotal)}/${U.fmt(g.mcMax)}`), el('td', {}, `${U.fmt(g.saTotal)}/${U.fmt(g.saMax)}`),
           el('td', { class: 'curvecell' }, g.curve ? (g.curve > 0 ? '+' : '') + U.fmt(g.curve) : '0'), el('td', {}, extra),
-          el('td', {}, `${U.fmt(g.total)}/${U.fmt(g.max)}`), el('td', {}, U.fmt(g.pct)),
+          el('td', {}, `${U.fmt(g.total)}/${U.fmt(g.max)}`),
           el('td', { class: 'flags ' + (g.attention ? 'badc' : 'okc'), title: g.status }, String(g.attention)),
           el('td', { class: 'status ' + (g.approved ? 'okc' : '') }, g.approval),
           e.sa.map((q, k) => {
@@ -3140,7 +3189,7 @@
       if (!alive()) { GEN.interrupted.add(examId); setGen(''); return; }
       const { stu, g } = graded[i];
       let name = studentFile(e, g) + '.pdf';
-      if (used.has(name)) name = U.safeName(`${g.name || 'student'} ${g.id || i + 1} - ${examFull(e)} (${U.fmt(g.pct)}%)`) + '.pdf';
+      if (used.has(name)) name = U.safeName(`${g.name || 'student'} ${g.id || i + 1} - ${examFull(e)} (${U.fmt(g.total)} of ${U.fmt(g.max)})`) + '.pdf';
       used.add(name);
       const ent = out.students[stu.id];
       if (ent) ent.ord = i;
@@ -3273,7 +3322,7 @@
         sel.onchange = async () => { if (sel.value) stu.mcOverride[q.id] = sel.value; else delete stu.mcOverride[q.id]; markDraft(stu); await saveStudent(stu); preview(stu); refreshDash(); };
         return el('label', { class: 'ovr ' + r.state }, `${i + 1}. key ${q.answer || '?'} `, sel);
       })));
-    box.appendChild(el('div', { class: 'card' }, el('div', { class: 'row between' }, el('h3', {}, `Preview: ${g.id} ${g.name} - ${U.fmt(g.total)}/${U.fmt(g.max)} (${U.fmt(g.pct)}%)`), el('div', { class: 'row tight' }, el('button', { class: 'btn small primary', id: 'btnPreviewPdf', onclick: () => exportStudent(stu) }, "Download this student's PDF"), el('button', { class: 'btn small', onclick: () => { box.innerHTML = ''; } }, 'Close'))),
+    box.appendChild(el('div', { class: 'card' }, el('div', { class: 'row between' }, el('h3', {}, `Preview: ${g.id} ${g.name} - ${U.fmt(g.total)}/${U.fmt(g.max)}`), el('div', { class: 'row tight' }, el('button', { class: 'btn small primary', id: 'btnPreviewPdf', onclick: () => exportStudent(stu) }, "Download this student's PDF"), el('button', { class: 'btn small', onclick: () => { box.innerHTML = ''; } }, 'Close'))),
       el('div', { class: 'previewpages', id: 'previewPages' }, pages.map((c, i) => { c.className = 'pv'; c.dataset.page = i + 1; return c; }))));
     box.appendChild(ovr);
     box.scrollIntoView({ behavior: 'smooth' });

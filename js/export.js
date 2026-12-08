@@ -48,9 +48,9 @@ const Export = (() => {
 
   // ---------- multi-sheet workbook with Excel's own colour-scale rules ----------
   // sheets: [{ name, header, rows, scale: header => boolean (columns that get the red-yellow-green scale), footer: [[...], ...] (optional rows below, after one blank row) }]
-  // Returns a Promise of the .xlsx bytes. The colour scale is a conditional-formatting rule (cfRule colorScale: red at 0, yellow at 50, green at 100),
+  // Returns a Promise of the .xlsx bytes. The colour scale is a conditional-formatting rule (cfRule colorScale: red at the lowest value, yellow at the median, dark green at the highest),
   // not cell fills, so Excel and Sheets shade every value on a gradient and update it when a value is edited.
-  const SCALE = { lo: 'FFF8696B', mid: 'FFFFEB84', hi: 'FF63BE7B' };
+  const SCALE = { lo: 'FFF8696B', mid: 'FFFFEB84', hi: 'FF1E7B34' };   // red (lowest), yellow, dark green (highest)
   function colW(header, rows, i) {
     let w = String(header[i] === undefined ? '' : header[i]).length + 2;
     rows.slice(0, 60).forEach(r => { const v = r[i]; if (v !== null && v !== undefined) w = Math.max(w, String(v).length + 1); });
@@ -89,7 +89,7 @@ const Export = (() => {
       // frozen header row
       x = x.replace(/<sheetView\b([^>]*?)\/>/, '<sheetView$1><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft"/></sheetView>');
       if (p.cols.length) {
-        const cf = p.cols.map((c, i) => `<conditionalFormatting sqref="${c}2:${c}${p.n + 1}"><cfRule type="colorScale" priority="${i + 1}"><colorScale><cfvo type="num" val="0"/><cfvo type="num" val="50"/><cfvo type="num" val="100"/><color rgb="${SCALE.lo}"/><color rgb="${SCALE.mid}"/><color rgb="${SCALE.hi}"/></colorScale></cfRule></conditionalFormatting>`).join('');
+        const cf = p.cols.map((c, i) => `<conditionalFormatting sqref="${c}2:${c}${p.n + 1}"><cfRule type="colorScale" priority="${i + 1}"><colorScale><cfvo type="min"/><cfvo type="percentile" val="50"/><cfvo type="max"/><color rgb="${SCALE.lo}"/><color rgb="${SCALE.mid}"/><color rgb="${SCALE.hi}"/></colorScale></cfRule></conditionalFormatting>`).join('');
         let at = -1;
         for (const tag of AFTER) { const i = x.indexOf(tag); if (i >= 0 && (at < 0 || i < at)) at = i; }
         if (at < 0) at = x.lastIndexOf('</worksheet>');

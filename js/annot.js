@@ -67,6 +67,15 @@ const Annot = (() => {
     const pts = quad([-1.7, j(R, 0.2)], [0, -0.5 + j(R, 0.2)], [1.7, 0.2 + j(R, 0.2)], 12);
     penStroke(ctx, xf(pts, x, y, s, j(R, 0.08)), w, { start: 0.6, end: 0.4 });
   }
+  // straight arrow from (sx,sy) to (ex,ey), pointing at the right choice
+  function straight(ctx, sx, sy, ex, ey, s, R, w) {
+    const body = quad([sx, sy], [(sx + ex) / 2, (sy + ey) / 2 + j(R, 0.1) * s], [ex, ey], 12);
+    penStroke(ctx, body, w, { start: 0.5, end: 0.75 });
+    const ang = Math.atan2(ey - sy, ex - sx), L = (1.8 + R() * 0.3) * s, spread = 0.5;
+    const h1 = [ex - L * Math.cos(ang - spread), ey - L * Math.sin(ang - spread)], h2 = [ex - L * Math.cos(ang + spread), ey - L * Math.sin(ang + spread)];
+    penStroke(ctx, quad(h1, [(h1[0] + ex) / 2, (h1[1] + ey) / 2], [ex, ey], 6), w * 0.95, { start: 0.6, end: 0.8 });
+    penStroke(ctx, quad([ex, ey], [(h2[0] + ex) / 2, (h2[1] + ey) / 2], h2, 6), w * 0.95, { start: 0.8, end: 0.45 });
+  }
   // curved arrow from (sx,sy) to (ex,ey) bowing to the left (into the margin)
   function arrow(ctx, sx, sy, ex, ey, s, R, w, laneX0) {
     const dy = ey - sy;
@@ -124,6 +133,8 @@ const Annot = (() => {
   function drawOverlay(ctx, exam, L, g, stu, pageNo, opts = {}) {
     const s = Layout.PX, W = 2.6 * (opts.scale || 1);
     const items = [];
+    const F = opts.free || null, PL = opts.placed || {}, occ = [];
+    L.sa.filter(q => q.page === pageNo && q.scoreBox).forEach(q => { const b = q.scoreBox; occ.push({ x: (b.x - 1.5) * s, y: (b.y - 1.5) * s, w: (b.w + 3) * s, h: (b.h + 3) * s }); });
     for (const q of L.mc.filter(q => q.page === pageNo)) {
       const r = g.mc[q.qid]; if (!r) continue;
       const R = U.rng(stu.id + ':' + q.qid);
@@ -159,21 +170,12 @@ const Annot = (() => {
       } else if (r.state === 'wrong' || r.state === 'multiple') {
         const marks = (r.state === 'multiple' ? (r.marked || []).filter(l => l !== r.key) : [r.answer]).filter(l => ch[l]);
         marks.forEach(l => { const b = px(ch[l]); cross(ctx, b.x - rad - 3.2 * s, b.y, s, R, W, 1.08); });
-        if (target && marks.length) {
-          const from = px(ch[marks[0]]);
-          let sx = from.x - rad - 6.6 * s, sy = from.y + 0.6 * s;
-          if (Math.abs(sy - target.y) < 1.5 * s) sy -= 3.5 * s;
-          arrow(ctx, sx, sy, target.x, target.y, s, R, W * 0.92, laneX0);
-        }
+        if (target && marks.length) straight(ctx, target.x - 7.5 * s, target.y, target.x, target.y, s, R, W * 0.92);
       } else if (r.state === 'blank') {
         const first = px(q.choices[0]);
         const dy = first.y - 0.2 * s;
         dash(ctx, first.x - rad - 3.0 * s, dy, s, R, W);
-        if (target) {
-          let sx = first.x - rad - 5.6 * s, sy = dy;
-          if (Math.abs(sy - target.y) < 1.5 * s) { sy = target.y - 4.0 * s; sx = first.x - rad - 6.5 * s; }
-          arrow(ctx, sx, sy, target.x, target.y, s, R, W * 0.92, laneX0);
-        }
+        if (target) straight(ctx, target.x - 7.5 * s, target.y, target.x, target.y, s, R, W * 0.92);
       }
     }
     for (const q of L.sa.filter(q => q.page === pageNo)) {
@@ -187,11 +189,19 @@ const Annot = (() => {
       }
       const text = [...(r.comments || []), r.note || ''].map(t => String(t).trim()).filter(Boolean).join('; ');
       if (text) {
-        const c = q.comment;
-        let px = 5.2 * s, lines = wrapHand(ctx, text, c.w * s, px);
-        while (lines.length > 2 && px > 3.0 * s) { px -= 0.3 * s; lines = wrapHand(ctx, text, c.w * s, px); }
-        if (lines.length > 2) { lines = lines.slice(0, 2); lines[1] = lines[1].replace(/\s*\S*$/, '') + '...'; }
-        lines.forEach((ln, i) => hand(ctx, ln, c.x * s + 1 * s, c.y * s + px * 0.95 + i * px * 0.95, px, R, { weight: 400, rot: j(R, 0.012) }));
+        const c = q.comment, b = q.box || c;
+        const maxW = Math.min(Math.max(c.w, 60), b.w * 0.7) * s;
+        let px = 5.0 * s, lines = wrapHand(ctx, text, maxW, px);
+        while (lines.length > 3 && px > 3.2 * s) { px -= 0.3 * s; lines = wrapHand(ctx, text, maxW, px); }
+        if (lines.length > 3) { lines = lines.slice(0, 3); lines[2] = lines[2].replace(/\s*\S*$/, '') + '...'; }
+        ctx.font = FONT(px, 400);
+        const tw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 0.5 * s, th = lines.length * px * 0.95 + 0.6 * s;
+        let at = r.cpos ? { x: r.cpos.x, y: r.cpos.y } : null;
+        if (!at && F) at = F({ x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s }, tw, th, { x: (b.x + 2) * s, y: (b.y + 2) * s }, occ);
+        if (!at) at = { x: c.x * s + 1 * s, y: c.y * s };
+        occ.push({ x: at.x, y: at.y, w: tw, h: th });
+        PL['c:' + q.qid] = { x: at.x, y: at.y, w: tw, h: th, q: q.qid };
+        lines.forEach((ln, i) => hand(ctx, ln, at.x, at.y + px * 0.95 * (i + 1) - 0.2 * px, px, R, { weight: 400, rot: j(R, 0.012) }));
       }
     }
     if (pageNo === 1 && L.cover && g.total !== undefined) {
@@ -199,33 +209,78 @@ const Annot = (() => {
       if (L.cover.compact) {
         // homework / quiz header: "Score ____ / total" in one line; the total goes on the blank, the percent at the right
         hand(ctx, U.fmt(g.total), (sb.x + 23) * s, (sb.y + 6.6) * s, 6.4 * s, R, { align: 'center', rot: -0.03 });
-        hand(ctx, `(${U.fmt(g.pct)}%)`, (sb.x + sb.w - 2) * s, (sb.y + 6.6) * s, 3.1 * s, R, { align: 'right', rot: -0.02 });
+        hand(ctx, `/ ${U.fmt(g.max)}`, (sb.x + sb.w - 2) * s, (sb.y + 6.6) * s, 3.4 * s, R, { align: 'right', rot: -0.02 });
       } else {
         const cx = (sb.x + sb.w / 2) * s;
         hand(ctx, `${U.fmt(g.total)}/${U.fmt(g.max)}`, cx, (sb.y + 15.5) * s, 11 * s, R, { align: 'center', rot: -0.04 });
-        hand(ctx, `(${U.fmt(g.pct)}%)`, cx + 1 * s, (sb.y + 24.5) * s, 6.4 * s, R, { align: 'center', rot: -0.03 });
       }
     }
     // free ink and stamps (teacher)
     const ink = (stu.ink && stu.ink[pageNo]) || [];
+    const boxOf = qid => { const qq = L.sa.find(x => x.qid === qid); return qq ? qq.box : null; };
     ink.forEach(st => {
-      if (st.type === 'check') check(ctx, st.x, st.y, s * 1.3, U.rng(st.id || 'c'), W * 1.1);
-      else if (st.type === 'cross') {
-        const R2 = U.rng(st.id || 'x');
-        cross(ctx, st.x, st.y, s * 1.3, R2, W * 1.1);
-        // a word or two of what was wrong, written to the left of the cross (right-aligned against it)
-        if (st.text) {
-          const maxW = st.tw || 60 * s;
-          let px = 4.6 * s, lines = wrapHand(ctx, st.text, maxW, px);
-          while (lines.length > 3 && px > 3.0 * s) { px -= 0.3 * s; lines = wrapHand(ctx, st.text, maxW, px); }
-          if (lines.length > 3) { lines = lines.slice(0, 3); lines[2] = lines[2].replace(/\s*\S*$/, '') + '...'; }
-          lines.forEach((ln, i) => hand(ctx, ln, st.x - 4.2 * s, st.y + 1.2 * s + i * px * 0.95, px, R2, { weight: 600, align: 'right', rot: j(R2, 0.012) }));
+      if (st.type !== 'check' && st.type !== 'cross' && st.type !== 'note') { inkStroke(ctx, st); return; }
+      const R2 = U.rng(st.id || 'x'), b = boxOf(st.q), rec = {};
+      // the mark: where it was put or moved; otherwise the emptiest spot near the top right of the answer box
+      if (st.type !== 'note') {
+        let m = { x: st.x, y: st.y };
+        if (!st.moved && F && b) {
+          const ms = 7.5 * s, band = { x: (b.x + b.w * 0.62) * s, y: b.y * s, w: b.w * 0.38 * s, h: Math.min(b.h, 40) * s };
+          const f = F(band, ms, ms, { x: st.x - ms / 2, y: st.y - ms / 2 }, occ);
+          if (f) m = { x: f.x + ms / 2, y: f.y + ms / 2 };
         }
+        if (st.type === 'check') check(ctx, m.x, m.y, s * 1.3, R2, W * 1.1); else cross(ctx, m.x, m.y, s * 1.3, R2, W * 1.1);
+        occ.push({ x: m.x - 4 * s, y: m.y - 4 * s, w: 8 * s, h: 8 * s });
+        rec.mark = { x: m.x, y: m.y };
       }
-      else inkStroke(ctx, st);
+      // the words: where they were moved, or the emptiest place in the answer box (never on the student's writing)
+      if (st.text) {
+        const maxW = st.tw || 60 * s;
+        let px = 4.6 * s, lines = wrapHand(ctx, st.text, maxW, px);
+        while (lines.length > 3 && px > 3.0 * s) { px -= 0.3 * s; lines = wrapHand(ctx, st.text, maxW, px); }
+        if (lines.length > 3) { lines = lines.slice(0, 3); lines[2] = lines[2].replace(/\s*\S*$/, '') + '...'; }
+        ctx.font = FONT(px, 600);
+        const tw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 0.5 * s, th = lines.length * px * 0.95 + 0.6 * s;
+        let at = st.tx !== undefined && st.tx !== null ? { x: st.tx, y: st.ty } : null;
+        if (!at && F && b) at = F({ x: b.x * s, y: b.y * s, w: b.w * s, h: b.h * s }, tw, th, rec.mark ? { x: rec.mark.x - tw - 4 * s, y: rec.mark.y - 2 * s } : { x: (b.x + 2) * s, y: (b.y + 2) * s }, occ);
+        if (!at) at = { x: (rec.mark ? rec.mark.x : st.x) - 4.2 * s - tw, y: (rec.mark ? rec.mark.y : st.y) - 3 * s };
+        occ.push({ x: at.x, y: at.y, w: tw, h: th });
+        rec.text = { x: at.x, y: at.y, w: tw, h: th };
+        lines.forEach((ln, i) => hand(ctx, ln, at.x, at.y + px * 0.95 * (i + 1) - 0.2 * px, px, R2, { weight: 600, rot: j(R2, 0.012) }));
+      }
+      if (st.id) PL[st.id] = rec;
     });
   }
 
+  // where the student did not write: a coarse ink map of the scan, searched for the emptiest rectangle
+  const PLACED = new Map();   // 'stuId:page' -> { itemId: { mark, text }, 'c:qid': rect } as last drawn (page px)
+  function freeFinder(img) {
+    const f = 4, w = Math.ceil(Layout.RW / f), h = Math.ceil(Layout.RH / f);
+    const c = CV.canvasOf(w, h), x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(img, 0, 0, w, h);
+    const d = x.getImageData(0, 0, w, h).data, I = new Float64Array((w + 1) * (h + 1));
+    for (let yy = 0; yy < h; yy++) { let row = 0; for (let xx = 0; xx < w; xx++) { const k = (yy * w + xx) * 4, r = d[k], g2 = d[k + 1], b2 = d[k + 2]; const red = r > g2 + 40 && r > b2 + 40; row += (!red && (r + g2 + b2) / 3 < 175) ? 1 : 0; I[(yy + 1) * (w + 1) + xx + 1] = I[yy * (w + 1) + xx + 1] + row; } }
+    const sum = (x0, y0, x1, y1) => I[y1 * (w + 1) + x1] - I[y0 * (w + 1) + x1] - I[y1 * (w + 1) + x0] + I[y0 * (w + 1) + x0];
+    return (rect, nw, nh, pref, occ) => {
+      const pad = 1.2 * Layout.PX;
+      const X0 = Math.max(0, Math.floor((rect.x + pad) / f)), Y0 = Math.max(0, Math.floor((rect.y + pad) / f));
+      const X1 = Math.min(w, Math.floor((rect.x + rect.w - pad) / f)), Y1 = Math.min(h, Math.floor((rect.y + rect.h - pad) / f));
+      const cw = Math.ceil(nw / f), ch = Math.ceil(nh / f), mg = Math.round(3 * Layout.PX / f);
+      if (X1 - X0 < cw || Y1 - Y0 < ch) return null;
+      let best = null, bc = 1e18;
+      for (let yy = Y0; yy + ch <= Y1; yy++) for (let xx = X0; xx + cw <= X1; xx++) {
+        // ink inside the rectangle and in a clear margin around it (so marks never touch the writing)
+        const ax = Math.max(0, xx - mg), ay = Math.max(0, yy - mg), bx = Math.min(w, xx + cw + mg), by = Math.min(h, yy + ch + mg);
+        let cost = sum(ax, ay, bx, by) * 1000;
+        if (cost > bc) continue;
+        const px = xx * f, py = yy * f;
+        for (const o of occ || []) if (px < o.x + o.w && px + nw > o.x && py < o.y + o.h && py + nh > o.y) cost += 1e7;
+        if (pref) cost += Math.hypot(px - pref.x, py - pref.y) / f;
+        if (cost < bc) { bc = cost; best = { x: px, y: py }; }
+      }
+      return best;
+    };
+  }
   // compose scan image + overlay into a canvas of the rectified size (or scaled)
   async function renderPage(img, exam, L, g, stu, pageNo, opt = {}) {
     await ensureFont();
@@ -238,7 +293,9 @@ const Annot = (() => {
     if (img) ctx.drawImage(img, 0, 0, W, H);
     const ov = CV.canvasOf(W, H), octx = ov.getContext('2d');
     octx.scale(sc, sc);
-    if (g && stu) drawOverlay(octx, exam, L, g, stu, pageNo);
+    const placed = {};
+    if (g && stu) drawOverlay(octx, exam, L, g, stu, pageNo, { free: img ? freeFinder(img) : null, placed });
+    if (stu) PLACED.set(stu.id + ':' + pageNo, placed);
     ctx.save();
     ctx.globalAlpha = 0.93;
     ctx.globalCompositeOperation = 'multiply';
@@ -247,5 +304,5 @@ const Annot = (() => {
     return c;
   }
 
-  return { ensureFont, renderPage, drawOverlay, check, cross, inkStroke, INK };
+  return { ensureFont, renderPage, drawOverlay, PLACED, check, cross, inkStroke, INK };
 })();
