@@ -23,8 +23,8 @@
     const L = layoutOf(exam, layout);
     const w = image.naturalWidth || image.videoWidth || image.width, h = image.naturalHeight || image.videoHeight || image.height;
     const res = CV.processSource(image, w, h);
-    if (!res.ok) return { ok: false, reason: res.reason, pageNo: null, examHashOk: false, id: null, mc: {}, saBoxes: [] };
-    const out = { ok: true, pageNo: res.page, examHashOk: res.hash === L.hash, id: null, idOk: false, mc: {}, saBoxes: [], omr: {}, idRead: null, quality: res.quality, warnings: [] };
+    if (!res.ok) return { ok: false, reason: res.reason, pageNo: null, examHashOk: false, hash16: null, id: null, mc: {}, saBoxes: [] };
+    const out = { ok: true, pageNo: res.page, examHashOk: res.hash === L.hash, hash16: res.hash16 != null ? res.hash16 : null, id: null, idOk: false, mc: {}, saBoxes: [], omr: {}, idRead: null, quality: res.quality, warnings: [] };
     if (!res.page) { out.warnings.push('Page code unreadable'); return out; }
     if (!out.examHashOk) out.warnings.push('Page belongs to a different exam or version');
     if (res.page > L.pageCount) { out.warnings.push('Page number beyond this exam'); return out; }

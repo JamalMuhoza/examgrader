@@ -69,6 +69,7 @@
     }
     Annot.ensureFont();
     Sync.start().catch(() => { });   // learns what is in Google Drive and queues exams that Drive does not have yet
+    if (cloudOk()) { loadRosters(); Sync.regIndex(false).catch(() => { }); }   // class rosters and the shared registry index, in the background
   }
 
   function buildNav() {
@@ -104,6 +105,7 @@
     Sync.devSaved(Math.max(S.exam.updated || 0, ...S.students.map(x => x.updated || 0)) || Date.now());
     Sync.showFor(S.exam);
     await loadQueue();
+    if (S.exam.cls) loadRosters();
   }
 
   function go(view) {
@@ -159,6 +161,7 @@
   async function saveExam(relayout = true) {
     const e = S.exam;
     e.updated = Date.now();
+    Sync.ensureUid(e);   // permanent id of this exam version in the shared registry (made once, never changed)
     if (relayout) { await prep(e); e.layout = Layout.compute(e); }
     e.layoutSig = geomSig(e.layout);
     await DB.put('exams', e);
@@ -196,7 +199,7 @@
   function newExam() {
     const st = S.settings;
     return {
-      id: uid('ex_'), created: Date.now(), updated: Date.now(),
+      id: uid('ex_'), uid: Sync.newUid(), cls: '', created: Date.now(), updated: Date.now(),
       school: st.school, course: st.course, teacher: st.teacher, title: 'New Exam', date: '', version: 'A', kind: 'exam', style: 2, mcColumns: 2, rules: '',
       idDigits: st.idDigits || 7, instructions: '', mc: [], sa: [], roster: [], comments: [...(st.comments || [])], uniText: true
     };
@@ -213,7 +216,37 @@
     return out;
   }
   function L() { return S.exam.layout; }
-  function rosterOf() { return S.exam.roster || []; }
+  function rosterOf() { return rosterFor(S.exam); }
+  // ---- classes (class sites) and their rosters ----
+  const CLASSES = [['', 'None'], ['iob', 'IOB'], ['bio1', 'Biochemistry I'], ['introchem', 'Intro Chem'], ['biochem2', 'Biochemistry II']];
+  const className = c => (CLASSES.find(x => x[0] === (c || '')) || ['', c])[1];
+  // the exam's own roster lines first (kept as typed), then the class roster from the class site (matched by student ID)
+  function rosterFor(exam) {
+    const base = (exam && exam.roster) || [];
+    const cr = exam && exam.cls && Sync.rostersNow()[exam.cls];
+    if (!cr || !Array.isArray(cr.students) || !cr.students.length) return base;
+    const have = new Set(base.map(r => String(r.id || '').trim()).filter(Boolean));
+    const out = base.slice(), digits = +exam.idDigits || 0;
+    cr.students.forEach(x => {
+      const sid = String(x.sid || '').trim(); if (!sid && !x.name) return;
+      [sid, digits > sid.length ? sid.padStart(digits, '0') : ''].filter(Boolean).forEach(id => {
+        if (have.has(id)) return; have.add(id);
+        out.push({ id, name: x.name || '', email: x.email || '', cls: exam.cls });
+      });
+      if (!sid && x.name) out.push({ id: '', name: x.name, email: x.email || '', cls: exam.cls });
+    });
+    return out;
+  }
+  // class rosters (read at most every 5 minutes): names fill in by student ID once they arrive
+  let rosterLoad = null;
+  function loadRosters() {
+    if (!cloudOk() || rosterLoad) return rosterLoad;
+    const before = Sync.regState.rostersAt;
+    rosterLoad = Sync.rosters(false).then(() => {
+      if (Sync.regState.rostersAt !== before && S.exam && S.exam.cls && ['scan', 'review', 'results', 'grade'].includes(S.view)) { if (S.view === 'scan') renderGroups(); else if (S.view === 'results') renderDash(); }
+    }).catch(() => { }).finally(() => { rosterLoad = null; });
+    return rosterLoad;
+  }
   // ---- naming, roster order and curve (shared by every screen and export) ----
   const TERMS = n => (n >= 1 && n <= 5 ? 'Spring' : n >= 6 && n <= 7 ? 'Summer' : 'Fall');
   function termOf(exam) {
@@ -231,7 +264,7 @@
   // position of a student in the exam roster (the class roster order); students not on the roster come last
   function rosterOrder(exam) {
     const byId = new Map(), byName = new Map(), email = new Map();
-    (exam.roster || []).forEach((r, i) => {
+    rosterFor(exam).forEach((r, i) => {
       const id = String(r.id || '').trim();
       if (id && !byId.has(id)) byId.set(id, i);
       if (r.name && !byName.has(nameKey(r.name))) byName.set(nameKey(r.name), i);
@@ -240,7 +273,7 @@
   }
   function rosterEmail(exam, g) {
     const id = String(g.id || '').trim(), k = nameKey(g.name);
-    const r = (exam.roster || []).find(x => (id && String(x.id || '').trim() === id) || (k && nameKey(x.name) === k));
+    const r = rosterFor(exam).find(x => (id && String(x.id || '').trim() === id) || (k && nameKey(x.name) === k));
     return r && r.email ? r.email : '';
   }
   // curve: the same points for every student (exam.curve.add) plus extra points for one student (stu.extra); both count in totals and percent
@@ -347,7 +380,7 @@
     const students = await DB.byExam('students', exam.id);
     const scans = await DB.scanMetas(exam.id);
     if (!exam.layout) await prep(exam);
-    const lay = exam.layout || Layout.compute(exam), roster = exam.roster || [];
+    const lay = exam.layout || Layout.compute(exam), roster = rosterFor(exam);
     return sortGraded(exam, students.map(stu => ({ stu, g: withCurve(exam, stu, Grade.compute(exam, lay, stu, scans, roster)) })));
   }
   const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -426,7 +459,7 @@
   }
   async function duplicateExam(e) {
     const c = JSON.parse(JSON.stringify(e));
-    c.id = uid('ex_'); c.title = (e.title || 'Exam') + ' (copy)'; c.created = c.updated = Date.now(); delete c.printedSig; delete c.versionOf;   // a copy is a new exam: not printed yet, not a version
+    c.id = uid('ex_'); c.title = (e.title || 'Exam') + ' (copy)'; c.created = c.updated = Date.now(); delete c.printedSig; delete c.versionOf; delete c.uid; delete c.acceptHashes; delete c.acceptHashes16;   // a copy is a new exam: not printed yet, not a version
     c.mc.forEach(q => q.id = uid('q_')); c.sa.forEach(q => q.id = uid('s_'));
     S.exam = c; await saveExam(); S.exam = null; await selectExam(c.id); buildNav(); go('exams');
   }
@@ -467,6 +500,11 @@
       field('School / institution', inp(e, 'school', { id: 'f_school' })),
       field('Course', inp(e, 'course', { id: 'f_course' })),
       field('Teacher', inp(e, 'teacher', { id: 'f_teacher' })),
+      field('Class', (() => {
+        const sel = el('select', { id: 'f_cls' }, CLASSES.map(([k, n]) => el('option', { value: k, selected: (e.cls || '') === k }, n)));
+        sel.onchange = () => { e.cls = sel.value; saveSoon(); loadRosters(); };
+        return sel;
+      })(), 'The class site this exam belongs to: names come from its roster, and approved results are sent to its gradebook.'),
       field('Type', kindSelect(Layout.kindOf(e), 'f_kind', k => { e.kind = k; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => rb.click(), 450); }), 'Exam: full cover page. Quiz or Homework: title, name, score and student ID in a strip at the top of page 1'),
       field('Exam title', inp(e, 'title', { id: 'f_title' }, () => buildNavSoon())),
       field('Date', inp(e, 'date', { id: 'f_date', type: 'date' }), (e.style || 1) === 2 ? 'The standard style prints the date blank so students write today\'s date. This field only sets the term in file names.' : ''),
@@ -595,7 +633,8 @@
     const ro = el('textarea', { id: 'rosterText', rows: 5, placeholder: 'ID,Name,Email\n1234567,Jane Doe,jdoe@example.edu' });
     ro.value = (e.roster || []).map(r => `${r.id},${r.name}${r.email ? ',' + r.email : ''}`).join('\n');
     v.appendChild(el('div', { class: 'card' }, el('h3', {}, 'Roster (optional)'),
-      el('p', { class: 'small muted' }, 'Paste ID,Name lines (CSV), with the email as a third column if you like. Keep them in the order of your class roster or Blackboard: students are listed in that order everywhere, and the gradebook has the Email column.'), ro,
+      el('p', { class: 'small muted' }, 'Paste ID,Name lines (CSV), with the email as a third column if you like. Keep them in the order of your class roster or Blackboard: students are listed in that order everywhere, and the gradebook has the Email column.'),
+      e.cls ? el('p', { class: 'small', id: 'clsRosterNote' }, (() => { const cr = Sync.rostersNow()[e.cls]; const n = cr && Array.isArray(cr.students) ? cr.students.length : 0; return n ? `The ${className(e.cls)} class roster (${n} students) is used too: names are filled in by student ID. Lines here come first.` : `Names come from the ${className(e.cls)} class roster by student ID once it is available.`; })()) : null, ro,
       el('div', { class: 'row' }, el('button', { class: 'btn', id: 'btnSaveRoster', onclick: async () => { e.roster = parseRosterEx(ro.value); await saveExam(false); toast(e.roster.length + ' roster entries saved'); } }, 'Save roster'))));
     if (!embedded) v.appendChild(el('div', { class: 'row' }, el('button', { class: 'btn primary', onclick: async () => { await saveExam(); go('print'); } }, 'Continue to Print')));
   }
@@ -615,6 +654,7 @@
           try {
             await saveExam();
             const ver = Layout.makeVersion(e, next, { shuffleWritten: sw.checked });
+            ver.uid = Sync.newUid();   // each version has its own registry entry
             ver.created = ver.updated = Date.now();
             await prep(ver); ver.layout = Layout.compute(ver); ver.layoutSig = geomSig(ver.layout);
             await DB.put('exams', ver); S.exams.unshift(ver);
@@ -1229,6 +1269,14 @@
     Object.entries(ids).forEach(([id, arr]) => { if (arr.length > 1 && !/\?/.test(id)) warnings.push(`Student ID ${id} appears ${arr.length} times.`); });
     const unassigned = S.scans.filter(s => !s.studentId);
     box.appendChild(el('div', { class: 'row between' }, el('h3', {}, `Students (${studs.length}) and pages (${S.scans.length})`)));
+    const lb = S.lastBatch && S.lastBatch.examId === S.exam.id && S.lastBatch.items.some(x => !x.open) ? S.lastBatch : null;
+    if (lb) box.appendChild(el('div', { class: 'card', id: 'batchReport' },
+      el('h3', {}, 'Last upload: pages filed by exam'),
+      el('ul', { class: 'batchlist' }, lb.items.map(x => el('li', { 'data-exam': x.examId },
+        el('strong', {}, x.label), x.open ? ' (open now)' : '', `: ${x.students} student(s), ${x.pages} page(s)`,
+        x.fetched ? el('span', { class: 'small muted' }, ' (exam loaded from the shared registry)') : null,
+        x.other ? el('div', { class: 'small warntext' }, `This exam belongs to ${className(x.cls)}, not ${className(S.exam.cls)}. It was graded anyway; its results go to ${className(x.cls)}.`) : null,
+        x.open ? null : el('button', { class: 'btn small', onclick: async () => { await selectExam(x.examId); go('scan'); } }, 'Open'))))));
     const summary = el('div', { class: 'card', id: 'scanSummary' });
     box.appendChild(summary);
     studs.forEach((stu, idx) => {
@@ -1345,9 +1393,10 @@
     scan.quality = res.quality;
     scan.page = res.page;
     scan.hash = res.hash;
+    scan.hash16 = res.hash16 != null ? res.hash16 : null;   // bottom page code (pages printed from Dec 2026 on); null on older pages
     scan.codeBits = res.code.bits.join('');
     if (!res.page) scan.warnings.push('Page code unreadable - set the page number');
-    else if (res.hash !== lay.hash && !(S.exam.acceptHashes || []).includes(res.hash)) { scan.warnings.push('Page belongs to a different exam or version'); scan.foreign = true; }
+    else if (!ownsPage(S.exam, lay, res.hash, scan.hash16)) { scan.warnings.push('Page belongs to a different exam or version'); scan.foreign = true; }
     else if (res.page > lay.pageCount) scan.warnings.push('Page number beyond this exam');
     if (res.quality.blur < S.settings.blurMin) scan.warnings.push('Image looks blurry');
     if (res.quality.pxPerMm < 2.6) scan.warnings.push('Low resolution capture');
@@ -1417,30 +1466,132 @@
     }
   }
 
-  // pages whose code belongs to another version of this exam (A, B) are filed under that version, read with its own layout
-  async function routeVersions(batch) {
-    const moved = new Set();
-    const root = Layout.versionRoot(S.exam);
-    const sibs = S.exams.filter(x => x.id !== S.exam.id && Layout.versionRoot(x) === root && x.layout);
-    if (!sibs.length) return moved;
-    const by = new Map();
-    batch.forEach(sc => {
-      if (!sc.ok || !sc.page || !sc.foreign || !sc.hash) return;
-      const sib = sibs.find(x => x.layout.hash === sc.hash);
-      if (sib) { if (!by.has(sib.id)) by.set(sib.id, { sib, list: [] }); by.get(sib.id).list.push(sc); }
+  // ---- mixed scanned batches: every page goes to its own exam by its page code (top: hash8, bottom: hash16) ----
+  const examH8 = x => (x.layout && x.layout.hash != null ? x.layout.hash : Layout.examHash(x));
+  const examH16 = x => Layout.examHash16(x);
+  // the page code belongs to this exam: same top code and (when the page has one) the same bottom code, or accepted as an earlier print of it
+  function ownsPage(exam, lay, h8, h16) {
+    if (h8 === (lay ? lay.hash : examH8(exam)) && (h16 == null || h16 === examH16(exam))) return true;
+    if (!(exam.acceptHashes || []).includes(h8)) return false;
+    const a16 = exam.acceptHashes16 || [];
+    return h16 == null || !a16.length || a16.includes(h16);
+  }
+  // one choice from several exams that share a top page code (older pages without the bottom code): asked once per upload
+  function askExam(n, list) {
+    return new Promise(resolve => {
+      let done = false;
+      const finish = v => { if (done) return; done = true; dlg.remove(); resolve(v); };
+      const sel = el('select', { id: 'askExamSel' }, list.map((c, i) => el('option', { value: i }, c.label)), el('option', { value: '-1' }, 'None of these: leave the pages here'));
+      const dlg = el('div', { class: 'modal', id: 'askExam' },
+        el('div', { class: 'modalbox' },
+          el('h3', {}, 'Which exam are these pages from?'),
+          el('p', {}, `${n} page(s) in this upload have an older page code that fits more than one exam. Choose the exam they belong to. The most recent one is selected.`),
+          el('div', { class: 'row wrap' }, sel,
+            el('button', { class: 'btn primary', id: 'askExamOk', onclick: () => { const i = +sel.value; finish(i >= 0 ? list[i] : null); } }, 'Use this exam'))));
+      document.body.appendChild(dlg);
     });
-    for (const { sib, list } of by.values()) {
-      for (const sc of list) { sc.examId = sib.id; sc.foreign = false; sc.warnings = (sc.warnings || []).filter(w => !/different exam/.test(w)); await reanalyze(sc, sib.layout); moved.add(sc); }
-      const studs = await DB.byExam('students', sib.id);
+  }
+  const recentFirst = (a, b) => (b.t || 0) - (a.t || 0);
+  // candidates: [{ t (updated), cls, label, ... }]; old pages (no bottom code): the class open now first, then the most recent; still several: ask once
+  async function chooseOne(cands, h16, n, memo) {
+    if (cands.length <= 1) return cands[0] || null;
+    cands = cands.slice().sort(recentFirst);
+    if (h16 != null) return cands[0];   // same exam id and version registered twice: the newest entry
+    const cur = S.exam && S.exam.cls;
+    const mine = cur ? cands.filter(c => c.cls === cur) : [];
+    if (mine.length === 1) return mine[0];
+    const pool = mine.length ? mine : cands;
+    if (memo.asked) return pool[0];
+    memo.asked = true;
+    return askExam(n, pool);
+  }
+  // an exam from the shared registry, made into an exam on this device (its definition, key, guide and instructions)
+  async function examFromRegistry(uid0) {
+    const ent = await Sync.regGet(uid0);
+    const have = S.exams.find(x => x.uid === ent.uid);
+    if (have) return have;
+    const ex = JSON.parse(JSON.stringify(ent.exam));
+    ex.uid = ent.uid; ex.cls = ent.cls || ex.cls || '';
+    ex.mc = ex.mc || []; ex.sa = ex.sa || []; ex.roster = ex.roster || []; ex.comments = ex.comments || [...(S.settings.comments || [])];
+    const kb = ent.keyBoxes || {};
+    if (Object.keys(kb).length) {
+      ex.keyScan = ex.keyScan || { at: Date.now(), pages: [], mc: {}, sa: {}, warnings: [] };
+      ex.keyScan.sa = {};
+      Object.entries(kb).forEach(([q, b]) => { if (b) ex.keyScan.sa[q] = String(b).replace(/^data:[^,]*,/, ''); });   // stored as the key reader makes it: JPEG base64
+    }
+    delete ex.keyHold; delete ex.layout;
+    ex.created = Date.now(); ex.updated = Number(ex.updated) || Date.now();
+    ex.fromRegistry = { uid: ent.uid, at: Date.now(), source: ent.source || 'examtool', classItemId: ent.classItemId || '' };
+    if (!ex.keySource && hasKey(ex)) ex.keySource = { type: 'registry', at: Date.now() };
+    await prep(ex); ex.layout = Layout.compute(ex); ex.layoutSig = geomSig(ex.layout); ex.printedSig = ex.layoutSig;   // printed already: its layout stays as printed
+    await DB.put('exams', ex);
+    Sync.regAdopt(ex).catch(() => { });   // the copy here matches the registry: nothing to send back
+    S.exams.unshift(ex);
+    return ex;
+  }
+  async function resolveExam(sc, memo) {
+    const h8 = sc.hash, h16 = sc.hash16 == null ? null : sc.hash16;
+    const key = h16 == null ? 'o' + h8 : h8 + ':' + h16;
+    if (memo.map.has(key)) return memo.map.get(key);
+    const run = (async () => {
+      const n = memo.count.get(key) || 1;
+      const local = S.exams.filter(x => x.id !== S.exam.id && examH8(x) === h8 && (h16 == null || examH16(x) === h16))
+        .map(x => ({ exam: x, t: x.updated || 0, cls: x.cls || '', label: examLabel(x) + (x.cls ? ' - ' + className(x.cls) : '') + (x.course ? ' - ' + x.course : '') }));
+      if (local.length) { const c = await chooseOne(local, h16, n, memo); return c ? c.exam : null; }
+      if (!cloudOk()) return null;
+      let idx = [];
+      try { idx = await Sync.regIndex(false); } catch (e) { idx = []; }
+      const rc = (idx || []).filter(e => +e.hash8 === h8 && (h16 == null || +e.hash16 === h16) && !S.exams.some(x => x.uid === e.uid || (x.id === e.examId && String(x.version || '') === String(e.version || ''))))
+        .map(e => ({ ent: e, t: Date.parse(e.updated) || 0, cls: e.cls || '', label: (e.title || 'Untitled') + (e.version ? ' (' + e.version + ')' : '') + (e.cls ? ' - ' + className(e.cls) : '') + ' - shared ' + String(e.updated || '').slice(0, 10) }));
+      const c = await chooseOne(rc, h16, n, memo);
+      if (!c) return null;
+      try { const ex = await examFromRegistry(c.ent.uid); memo.fetched.push(ex); return ex; }
+      catch (err) { console.warn('registry', err); toast('Could not load an exam from the shared registry: ' + err.message, 'bad'); return null; }
+    })();
+    memo.map.set(key, run);
+    return run;
+  }
+  // pages of other exams (another version, another exam on this device, or one in the shared registry) are filed under that exam,
+  // read with its own layout. Returns the set of scans moved away from the open exam and, per exam, the scans it received.
+  async function routeExams(batch, memo) {
+    const moved = new Set(), by = new Map();
+    const away = batch.filter(sc => sc.ok && sc.page && sc.foreign && sc.hash != null);
+    away.forEach(sc => { const k = sc.hash16 == null ? 'o' + sc.hash : sc.hash + ':' + sc.hash16; memo.count.set(k, (memo.count.get(k) || 0) + 1); });
+    for (const sc of away) {
+      const tx = await resolveExam(sc, memo);
+      if (!tx || tx.id === S.exam.id) continue;
+      if (!by.has(tx.id)) by.set(tx.id, { exam: tx, list: [] });
+      by.get(tx.id).list.push(sc);
+    }
+    const cur = S.exam;
+    for (const { exam: tx, list } of by.values()) {
+      if (!tx.layout) { await prep(tx); tx.layout = Layout.compute(tx); tx.layoutSig = geomSig(tx.layout); await Sync.quietly(() => DB.put('exams', tx)); }
+      list.sort((a, b) => a.seq - b.seq);
+      for (const sc of list) {
+        sc.examId = tx.id; sc.foreign = false;
+        sc.warnings = (sc.warnings || []).filter(w => !/different exam|beyond this exam/.test(w));
+        if (sc.page > tx.layout.pageCount) sc.warnings.push('Page number beyond this exam');
+        await reanalyze(sc, tx.layout); moved.add(sc);
+      }
+      const studs = await DB.byExam('students', tx.id);
       const last = studs.slice().sort((a, b) => b.key - a.key)[0];
       const nk = studs.reduce((m, x) => Math.max(m, x.key || 0), 0) + 1;
-      const created = Grade.group(list, studs, last && last.id, sib.id, nk);
-      for (const st of created) await DB.put('students', st);
+      const created = Grade.group(list.filter(sc => !(sc.warnings || []).some(w => /beyond this exam/.test(w))), studs, last && last.id, tx.id, nk);
+      const other = !!(cur.cls && tx.cls && cur.cls !== tx.cls);
+      for (const st of created) { if (other) st.uploadCls = cur.cls; await DB.put('students', st); }
       for (const sc of list) await DB.put('scans', sc);
-      if (Sync.markDirty) Sync.markDirty(sib.id);
-      toast(`${list.length} page(s) belong to version ${sib.version || ''} and were filed there. Open that version to review them.`, 'good');
+      if (Sync.markDirty) Sync.markDirty(tx.id);
+      const f = memo.filed.get(tx.id); if (f) f.list.push(...list); else memo.filed.set(tx.id, { exam: tx, list: list.slice() });
     }
     return moved;
+  }
+  // per exam: how many students this upload brought (pages filed to a student) and its pages
+  function batchReport(memo, ownScans) {
+    const items = [];
+    const count = list => new Set(list.filter(sc => sc.studentId).map(sc => sc.studentId)).size;
+    if (ownScans.length) items.push({ examId: S.exam.id, label: examLabel(S.exam), cls: S.exam.cls || '', students: count(ownScans), pages: ownScans.length, open: true });
+    for (const { exam, list } of memo.filed.values()) items.push({ examId: exam.id, label: examLabel(exam), cls: exam.cls || '', students: count(list), pages: list.length, other: !!(S.exam.cls && exam.cls && exam.cls !== S.exam.cls), fetched: memo.fetched.includes(exam) });
+    return items;
   }
   async function ingestFiles(files) {
     const p = $('#progress');
@@ -1449,6 +1600,7 @@
     const images = files.filter(f => !pdfs.includes(f));
     const groups = pdfs.map(f => [f]);
     if (images.length) groups.push(images);   // photos chosen together are one scan session, in selection order
+    const memo = { map: new Map(), count: new Map(), filed: new Map(), fetched: [], asked: false }, own = [];
     for (const grp of groups) {
       const batchSeq = nextBatch();
       const batch = [];
@@ -1457,12 +1609,17 @@
           batch.push(await makeScan(src, w, h, batchSeq, idx === null ? batch.length : idx, label));
         });
       }
-      const moved = await routeVersions(batch);
-      await commitBatch(batch.filter(sc => !moved.has(sc)), true);
+      const moved = await routeExams(batch, memo);
+      const stay = batch.filter(sc => !moved.has(sc));
+      await commitBatch(stay, true);
+      own.push(...stay);
       total += batch.length;
     }
-    if (p) p.textContent = `Processed ${total} page(s).`;
-    toast(`Processed ${total} page(s)`);
+    S.lastBatch = { at: Date.now(), examId: S.exam.id, items: batchReport(memo, own) };
+    if (memo.fetched.length) buildNav();
+    const others = S.lastBatch.items.filter(x => !x.open);
+    if (p) p.textContent = `Processed ${total} page(s).` + (others.length ? ' ' + S.lastBatch.items.map(x => `${x.label}: ${x.students} student(s)`).join('; ') + '.' : '');
+    toast(others.length ? `Processed ${total} page(s) from ${S.lastBatch.items.length} exams: ` + S.lastBatch.items.map(x => `${x.label} ${x.students} student(s)`).join(', ') : `Processed ${total} page(s)`, others.length ? 'good' : '');
     renderGroups();
     await afterIngest(true);
   }
@@ -1525,6 +1682,8 @@
 
   async function acceptForeign(list) {
     const e = S.exam; e.acceptHashes = Array.from(new Set([...(e.acceptHashes || []), ...list.map(sc => sc.hash)]));
+    const h16s = list.map(sc => sc.hash16).filter(h => h != null);
+    if (h16s.length || (e.acceptHashes16 || []).length) e.acceptHashes16 = Array.from(new Set([...(e.acceptHashes16 || []), ...h16s]));
     await saveExam(false);
     for (const sc of list) { sc.foreign = false; sc.warnings = (sc.warnings || []).filter(w => !/different exam/.test(w)); await reanalyze(sc); }
     const ordered = list.filter(sc => !sc.studentId).sort((a, b) => (a.batchSeq - b.batchSeq) || (a.seq - b.seq));
@@ -2970,6 +3129,9 @@
       el('div', { class: 'row wrap' },
         el('button', { class: 'btn primary', id: 'btnApproveAll', onclick: () => approveStudents(S.students.filter(s => s.status !== 'approved')) }, 'Approve all'),
         el('span', { id: 'approveProgress', class: 'small muted' }, GEN.progress || '')),
+      el('div', { class: 'row wrap', id: 'classSendRow' },
+        el('button', { class: 'btn', id: 'btnSendClass', disabled: !S.exam.cls, title: S.exam.cls ? 'Send every approved student\'s score, points per question and marked PDF to the ' + className(S.exam.cls) + ' gradebook' : 'Choose the class in Exam setup first', onclick: () => sendToClass(false) }, S.exam.cls ? 'Send to class (' + className(S.exam.cls) + ')' : 'Send to class'),
+        el('span', { id: 'classSent', class: 'small muted', role: 'status' })),
       el('div', { id: 'approveSummary' })));
     const ex = el('div', { class: 'card' }, el('h3', {}, 'Export now (graded drafts and approved students)'),
       el('p', { class: 'small muted' }, 'These buttons work before approval: they use every student graded so far, and the Status and Approval columns say which are still drafts. The gradebook buttons need no Google setup. Save to Google Drive uploads each student\'s marked PDF and the gradebook (including the All exams tab).'),
@@ -2985,6 +3147,7 @@
     renderDash();
     const out = await loadOut();
     await renderApproveSummary(out);
+    renderClassSent();
     // files of approved students that were interrupted (another exam was opened while they were being made): make them now
     if (GEN.interrupted.has(S.exam.id) && !GEN.busy) { GEN.interrupted.delete(S.exam.id); generateOutputs(); }
   }
@@ -3245,10 +3408,71 @@
       } catch (err) { out.cloud = { ok: false, error: err.message }; }
     }
     await DB.setKV(key, out);   // always the exam this run was for, even if another exam is open now
+    if (graded.length && e.cls && cloudOk() && alive()) await sendToClass(true, out);   // approved results go to the class gradebook
     setGen('');
     if (alive()) await renderApproveSummary(out);
     if (out.cloud && !out.cloud.ok) toast('Saving to Google Drive failed: ' + out.cloud.error, 'bad');
     else toast(`Done: ${graded.length} approved student(s), PDFs and gradebooks ready${out.cloud ? ' and saved to Google Drive' : ''}.`, 'good');
+  }
+
+  // ---- results to the class site: every approved student (score after curve and rounding, points per question, marked PDF) ----
+  const sentKey = id => 'classSent:' + id;
+  async function renderClassSent() {
+    const box = $('#classSent'); if (!box || !S.exam) return;
+    const examId = S.exam.id, r = await DB.getKV(sentKey(examId), null);
+    if (!S.exam || S.exam.id !== examId) return;
+    box.classList.toggle('warntext', !!(r && !r.ok));
+    box.textContent = !S.exam.cls ? 'Choose the class in Exam setup to send results to its gradebook.'
+      : !r ? 'Not sent to the class yet. Approved results are sent automatically when you approve.'
+        : r.ok ? `Sent to ${className(r.cls)} ${new Date(r.at).toLocaleString()}: ${r.n} student(s).` : `Sending to ${className(r.cls)} failed ${new Date(r.at).toLocaleString()}: ${r.error}`;
+  }
+  async function sendToClass(auto, out0) {
+    const e = S.exam; if (!e) return;
+    if (!e.cls) { if (!auto) toast('Choose the class in Exam setup first', 'bad'); return; }
+    if (!cloudOk()) { if (!auto) toast('Set the Exam Tool server address in Settings first', 'bad'); return; }
+    if (Sync.ensureUid(e)) await saveExam(false);
+    const examId = e.id, cls = e.cls;
+    const graded = sortedGraded().filter(x => x.g.approved);
+    if (!graded.length) { if (!auto) toast('No approved students yet: approve first, then send.', 'bad'); return; }
+    const btn = $('#btnSendClass'); if (btn) btn.disabled = true;
+    const say = t => { const b = $('#classSent'); if (b && S.exam && S.exam.id === examId) { b.classList.remove('warntext'); b.textContent = t; } };
+    const out = out0 || await loadOut();
+    const b64 = async blob => (await U.blobToDataURL(blob)).split(',')[1];
+    const items = [];
+    try {
+      for (let i = 0; i < graded.length; i++) {
+        const { stu, g } = graded[i];
+        say(`Sending to ${className(cls)}: preparing student ${i + 1} of ${graded.length}...`);
+        const sid = /^\d+$/.test(String(g.id || '').trim()) ? String(g.id).trim() : '';
+        const key = sid || g.email || g.name;
+        if (!key) continue;   // no ID, email or name: the class gradebook could not match this student
+        const row = { sid, name: g.name || '', email: g.email || '', score: g.total, max: g.max, mc: {}, sa: {}, status: 'approved', wrongClass: stu.uploadCls && stu.uploadCls !== cls ? stu.uploadCls : '' };
+        (e.mc || []).forEach(q => { const r = g.mc[q.id] || {}; row.mc[q.id] = { answer: r.answer || '', pts: r.pts || 0 }; });
+        (e.sa || []).forEach(q => { const r = g.sa[q.id] || {}; row.sa[q.id] = { pts: r.pts === null || r.pts === undefined ? 0 : r.pts, max: +q.max || 0, comment: [r.note, ...(r.comments || [])].filter(Boolean).join('; ') }; });
+        const ent = out && out.examId === examId && out.students ? out.students[stu.id] : null;
+        const blob = ent && ent.blob && ent.stamp === stu.approvedAt ? ent.blob : (await studentPdf(stu)).doc.output('blob');
+        items.push({ key, row, pdf: await b64(blob) });
+        await U.sleep(0);
+      }
+      // several requests when the PDFs are large (the server takes about 45 MB per request)
+      const LIMIT = 25 * 1024 * 1024, groups = [[]];
+      let size = 0;
+      items.forEach(it => { if (size + it.pdf.length > LIMIT && groups[groups.length - 1].length) { groups.push([]); size = 0; } groups[groups.length - 1].push(it); size += it.pdf.length; });
+      let sent = 0;
+      for (const grp of groups) {
+        if (!grp.length) continue;
+        say(`Sending to ${className(cls)}: ${sent + grp.length} of ${items.length} student(s)...`);
+        const pdfs = {}; grp.forEach(it => { pdfs[it.key] = it.pdf; });
+        await Sync.post({ action: 'resultsPut', cls, uid: e.uid, title: examLabel(e), kind: Layout.kindOf(e), max: graded[0].g.max, rows: grp.map(it => it.row), pdfs });
+        sent += grp.length;
+      }
+      await DB.setKV(sentKey(examId), { at: Date.now(), ok: true, n: sent, cls, uid: e.uid });
+      if (!auto) toast(`Sent ${sent} approved student(s) to ${className(cls)}`, 'good');
+    } catch (err) {
+      await DB.setKV(sentKey(examId), { at: Date.now(), ok: false, error: err.message || String(err), cls, uid: e.uid });
+      toast('Sending to the class failed: ' + (err.message || err), 'bad');
+    } finally { const b = $('#btnSendClass'); if (b) b.disabled = !(S.exam && S.exam.cls); }
+    renderClassSent();
   }
 
   function outFiles(out) {
@@ -3545,6 +3769,6 @@
   }
 
   // expose a small hook for automated tests
-  window.ExamGrader = { S, Q, guideFull, go, selectExam, parseBulk, importFiles, runAiImport, gradeOf, renderStudentPages, saveExam, commitBatch, makeScan, approveStudents, runQueue, loadOut: () => loadOut(), genChain: () => GEN.chain, genBusy: () => GEN.busy + (AUTO.set.size ? 1 : 0) };
+  window.ExamGrader = { S, Q, ingestFiles, sendToClass, saveNow, rosterFor, guideFull, go, selectExam, parseBulk, importFiles, runAiImport, gradeOf, renderStudentPages, saveExam, commitBatch, makeScan, approveStudents, runQueue, loadOut: () => loadOut(), genChain: () => GEN.chain, genBusy: () => GEN.busy + (AUTO.set.size ? 1 : 0) };
   window.addEventListener('DOMContentLoaded', boot);
 })();

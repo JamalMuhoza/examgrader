@@ -39,6 +39,21 @@ const U = (() => {
     return h >>> 0;
   }
   function hash8(str) { const h = fnv(str); return ((h >>> 24) ^ (h >>> 16) ^ (h >>> 8) ^ h) & 255; }
+  // 16 bit exam hash (bottom page code): FNV-1a 32 bit over the UTF-8 bytes, folded to 16 bits
+  function hash16(str) {
+    const b = [];
+    for (let i = 0; i < str.length; i++) {
+      let c = str.charCodeAt(i);
+      if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length) { const d = str.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+      if (c < 0x80) b.push(c);
+      else if (c < 0x800) b.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0x10000) b.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else b.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    let h = 0x811c9dc5;
+    for (const x of b) { h ^= x; h = Math.imul(h, 0x01000193) >>> 0; }
+    return ((h >>> 16) ^ (h & 0xffff)) >>> 0;
+  }
 
   // deterministic pseudo random generator (mulberry32)
   function rng(seed) {
@@ -108,5 +123,5 @@ const U = (() => {
     setTimeout(() => t.remove(), 4400);
   }
 
-  return { $, $$, el, uid, fnv, hash8, rng, download, safeName, pdfText, blobToDataURL, dataURLToBlob, canvasToBlob, loadImage, blobToImage, sleep, fmt, esc, toast };
+  return { $, $$, el, uid, fnv, hash8, hash16, rng, download, safeName, pdfText, blobToDataURL, dataURLToBlob, canvasToBlob, loadImage, blobToImage, sleep, fmt, esc, toast };
 })();

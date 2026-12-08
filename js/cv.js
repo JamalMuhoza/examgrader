@@ -256,7 +256,8 @@ const CV = (() => {
   }
 
   // ---------- page code reading (in source coordinates via H) ----------
-  function readCode(g, w, h, H) {
+  // bottom = true reads the bottom strip (Layout.codeCells2 / decodeBits2; white reference mirrored below)
+  function readCode(g, w, h, H, bottom) {
     const PX = Layout.PX, C = Layout.CODE;
     const meanAt = (xmm, ymm, half) => {
       let s = 0, n = 0;
@@ -268,14 +269,14 @@ const CV = (() => {
     };
     const black = Layout.MARKERS.reduce((a, m) => a + meanAt(m.x, m.y, 2.5), 0) / 4;
     let white = 0; const wpts = [];
-    for (let i = 0; i < 8; i++) wpts.push(meanAt(C.x0 + 4 + i * 10.5, 18.2, 0.8));
+    for (let i = 0; i < 8; i++) wpts.push(meanAt(C.x0 + 4 + i * 10.5, bottom ? Layout.PAGE.h - 18.2 : 18.2, 0.8));
     wpts.sort((a, b) => b - a); white = (wpts[1] + wpts[2] + wpts[3]) / 3;
-    const cells = Layout.codeCells();
+    const cells = bottom ? Layout.codeCells2() : Layout.codeCells();
     const vals = cells.map(c => meanAt(c.x, c.y, C.cell * 0.3));
     const thr = (white + black) / 2;
     const bits = vals.map(v => v < thr ? 1 : 0);
     const margin = Math.min(...vals.map(v => Math.abs(v - thr))) / Math.max(1, white - black);
-    return { bits, decoded: Layout.decodeBits(bits), contrast: white - black, margin };
+    return { bits, decoded: bottom ? Layout.decodeBits2(bits) : Layout.decodeBits(bits), contrast: white - black, margin };
   }
 
   // ---------- full page processing ----------
@@ -293,17 +294,18 @@ const CV = (() => {
     const side = m.side * det.scale;
     const pts = m.pts.map(p => refineMarker(fg, sw, sh, { x: p.x * det.scale, y: p.y * det.scale }, side));
     const dst = Layout.MARKERS.map(p => ({ x: p.x * Layout.PX, y: p.y * Layout.PX }));
-    // two orientation candidates (0 and 180 degrees); the page code decides
+    // two orientation candidates (0 and 180 degrees); the page codes decide. Both are read: a rotated bottom strip can
+    // pass the top decoder by chance, so a candidate whose top and bottom codes both decode wins (ties keep the first).
     const orders = [[0, 1, 2, 3], [2, 3, 0, 1]];
     let best = null;
     for (const o of orders) {
       const sp = o.map(i => pts[i]);
       const H = homography(dst, sp);
       if (!H) continue;
-      const code = readCode(fg, sw, sh, H);
-      const cand = { H, code, sp };
-      if (code.decoded) { best = cand; break; }
-      if (!best) best = cand;
+      const code = readCode(fg, sw, sh, H), code2 = readCode(fg, sw, sh, H, true);
+      const cand = { H, code, code2, sp, score: (code.decoded ? 2 : 0) + (code2.decoded ? 1 : 0) };
+      if (!best || cand.score > best.score) best = cand;
+      if (best.score === 3) break;
     }
     if (!best) return { ok: false, reason: 'Geometry could not be solved' };
     const RW = Layout.RW, RH = Layout.RH;
@@ -315,6 +317,7 @@ const CV = (() => {
     return {
       ok: true, rect, rg, code: best.code, page: best.code.decoded ? best.code.decoded.page : null,
       hash: best.code.decoded ? best.code.decoded.hash : null,
+      hash16: best.code.decoded && best.code2.decoded ? best.code2.decoded.hash16 : null,
       quality: { blur, pxPerMm, contrast: best.code.contrast, codeMargin: best.code.margin },
       corners: best.sp, ms: performance.now() - t0
     };

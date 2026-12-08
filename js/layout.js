@@ -44,6 +44,30 @@ const Layout = (() => {
     for (let i = 0; i < CODE.n; i++) out.push({ x: CODE.x0 + i * CODE.pitch + CODE.cell / 2, y: CODE.y + CODE.cell / 2 });
     return out;
   }
+  // Bottom page code (Dec 2026): 20 cells mirrored below, [0,1] start + 16 bit hash16 (MSB first) + 2 bit check
+  function codeBits2(hash16) {
+    const bits = [0, 1];
+    for (let i = 15; i >= 0; i--) bits.push((hash16 >> i) & 1);
+    let pc = 0; for (let i = 0; i < 16; i++) pc += (hash16 >> i) & 1;
+    const chk = (pc + 1) & 3;
+    bits.push((chk >> 1) & 1, chk & 1);
+    return bits;
+  }
+  function decodeBits2(bits) {
+    if (!bits || bits.length !== CODE.n || bits[0] !== 0 || bits[1] !== 1) return null;
+    let h = 0, pc = 0;
+    for (let i = 2; i < 18; i++) { h = (h << 1) | bits[i]; pc += bits[i]; }
+    const chk = (bits[18] << 1) | bits[19];
+    if (((pc + 1) & 3) !== chk) return null;
+    return { hash16: h };
+  }
+  const CODE2_Y = PAGE.h - CODE.y - CODE.cell;   // top edge of the bottom strip cells
+  function codeCells2() {
+    const out = [];
+    for (let i = 0; i < CODE.n; i++) out.push({ x: CODE.x0 + i * CODE.pitch + CODE.cell / 2, y: CODE2_Y + CODE.cell / 2 });
+    return out;
+  }
+  function examHash16(exam) { return U.hash16(exam.id + '|' + (exam.version || '')); }
   function examHash(exam) { return U.hash8(exam.id + '|' + (exam.version || '')); }
 
   const PTMM = 0.3528; // mm per point
@@ -271,7 +295,7 @@ const Layout = (() => {
     [0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65].forEach(m => cfg.push({ _mcScale: m }));
     [1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65].forEach(m => cfg.push({ _wide: true, _mcScale: m }));
     [0.85, 0.7, 0.55, 0.45, 0.35, 0.28, 0.22, 0.17].forEach(k => { cfg.push({ _mcScale: 0.65, _picK: k }); cfg.push({ _wide: true, _mcScale: 0.65, _picK: k }); });
-    for (const c of cfg) { const L = compute0(Object.assign({}, exam, c)); if (!L._over) { delete L._over; L.hash = L0.hash; return L; } }
+    for (const c of cfg) { const L = compute0(Object.assign({}, exam, c)); if (!L._over) { delete L._over; L.hash = L0.hash; L.hash16 = L0.hash16; return L; } }
     delete L0._over; return L0;
   }
   function compute0(exam) {
@@ -279,7 +303,7 @@ const Layout = (() => {
     const doc = new jsPDF({ unit: 'mm', format: 'letter' });
     const L = {
       version: 2, page: PAGE, dpi: DPI, markers: MARKERS, markerSize: MK.size, code: CODE,
-      hash: examHash(exam), pages: [], mc: [], sa: [], cover: null, texts: [], issues: []
+      hash: examHash(exam), hash16: examHash16(exam), pages: [], mc: [], sa: [], cover: null, texts: [], issues: []
     };
     const PT = 25.4 / 72;   // mm per PDF point (pictures cut from the teacher's PDF)
     // ---- cover (exam) or a compact header strip on page 1 (homework, quiz) ----
@@ -767,6 +791,9 @@ const Layout = (() => {
     L.markers.forEach(m => doc.rect(m.x - MK.size / 2, m.y - MK.size / 2, MK.size, MK.size, 'F'));
     const bits = codeBits(L.hash, pageNo);
     codeCells().forEach((c, i) => { if (bits[i]) doc.rect(c.x - CODE.cell / 2, c.y - CODE.cell / 2, CODE.cell, CODE.cell, 'F'); });
+    const h16 = L.hash16 != null ? L.hash16 : examHash16(exam);
+    const bits2 = codeBits2(h16);
+    codeCells2().forEach((c, i) => { if (bits2[i]) doc.rect(c.x - CODE.cell / 2, c.y - CODE.cell / 2, CODE.cell, CODE.cell, 'F'); });
     doc.setTextColor(90); doc.setFont('helvetica', 'normal'); doc.setFontSize(8);
     doc.text(`Page ${pageNo} of ${L.pageCount}`, CONTENT.left, PAGE.h - 13.2);
     if (pageNo > 1 && L.style === 2) {
@@ -830,7 +857,7 @@ const Layout = (() => {
         const src = x.kind === 'ref' ? (exam.refPages || []).find(r => r.id === x.id) : (exam.frontPages || []).find(r => r.id === x.id);
         if (src) pic(src.img, x.img, x.id);
         doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(110);
-        doc.text(x.kind === 'ref' ? 'Reference page: not graded' : 'From the original exam: not graded', CONTENT.right, PAGE.h - 13.2, { align: 'right' });
+        doc.text(x.kind === 'ref' ? 'Reference page: not graded' : 'From the original exam: not graded', CONTENT.right, PAGE.h - 13.2, { align: 'right' });   // starts about 3 mm right of the bottom code strip
       });
       L.sa.filter(s => s.page === p).forEach((s, i) => {
         const q = (exam.sa || []).find(z => z.id === s.qid) || {};
@@ -985,7 +1012,7 @@ const Layout = (() => {
     if (nSA) doc.text(`Written response: ${nSA} questions, ${U.fmt(saPts)} points`, CONTENT.left, sy + 5.5);
     doc.text(`Total: ${U.fmt(mcPts + saPts)} points`, CONTENT.left, sy + 11);
     doc.setFontSize(8); doc.setTextColor(120);
-    doc.text('Do not write on the black squares or the small code squares at the top of each page.', CONTENT.left, 252);
+    doc.text('Do not write on the black squares or the small code squares at the top and bottom of each page.', CONTENT.left, 252);
   }
 
   // style 2 cover: minimal. School, course, teacher, title, version, Name, Date (blank), Student ID grid (if any), score box, one short line.
@@ -1112,5 +1139,5 @@ const Layout = (() => {
   // pages that are printed but never graded (kept cover art, reference pages): a student may hand them in or not
   function ungradedPage(L, p) { const pg = (L.pages || []).find(x => x.no === p); return !!pg && (pg.kind === 'ref' || pg.kind === 'extra'); }
 
-  return { prepareMath, mathPreview, makeVersion, versionRoot, PAGE, DPI, PX, RW, RH, MK, MARKERS, CODE, SAFE, CONTENT, BUB_R, LETTERS, compute, buildPDF, preflight, codeBits, decodeBits, codeCells, examHash, mm2px, px2mm, loadFont, needsUni, ungradedPage, kindOf, isCompact, KINDS, fontReady: () => !!UNI, runsOf, hasMarkup };
+  return { prepareMath, mathPreview, makeVersion, versionRoot, PAGE, DPI, PX, RW, RH, MK, MARKERS, CODE, SAFE, CONTENT, BUB_R, LETTERS, compute, buildPDF, preflight, codeBits, decodeBits, codeCells, codeBits2, decodeBits2, codeCells2, examHash, examHash16, mm2px, px2mm, loadFont, needsUni, ungradedPage, kindOf, isCompact, KINDS, fontReady: () => !!UNI, runsOf, hasMarkup };
 })();

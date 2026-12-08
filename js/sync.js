@@ -87,6 +87,7 @@ const Sync = (() => {
       }
       if (host.exam() && host.exam().id === id) setDrive('ok', '', Date.now());
       host.changed && host.changed('pushed', id);
+      if (p.exam.uid) regQueue(id);   // the shared registry copy follows the Drive copy (sent only when the definition or key changed)
       return { ok: true, result: r };
     } catch (err) {
       st.dirty.add(id);
@@ -129,6 +130,8 @@ const Sync = (() => {
         keepLocalDef = (Number(rem.updated) || 0) <= (Number(local.updated) || 0) || !!r.examImagesRemoved;
         exam = keepLocalDef ? local : { ...rem };
         out.defFromDrive = !keepLocalDef;
+        if (!keepLocalDef && !exam.uid && local.uid) exam.uid = local.uid;   // the registry id stays the same once made
+        if (!keepLocalDef && exam.cls === undefined && local.cls) exam.cls = local.cls;
       } else out.created = true;
       const ls = local ? await DB.byExam('students', rem.id) : [];
       const lmap = new Map(ls.map(s => [s.id, s]));
@@ -204,6 +207,118 @@ const Sync = (() => {
   // run fn without queuing a Drive save for what it writes (derived data such as a recomputed page layout)
   async function quietly(fn) { st.quiet++; try { return await fn(); } finally { st.quiet--; } }
 
+  // ---------- shared registry, class rosters and class results (Exam Tool/Shared on the server's Drive) ----------
+  // Every exam version has a permanent uid ('A' + 9 of 0-9 A-Z). Its definition and key go to the shared registry when they change,
+  // so a class site (and this page on another device) can find the exam from a scanned page code (hash8 + hash16).
+  const REG_TTL = 5 * 60 * 1000, REG_DEBOUNCE = 4000;
+  const UIDCH = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const reg = { sigs: null, dirty: new Set(), timer: 0, index: null, indexAt: 0, indexP: null, rosters: null, rostersAt: 0, rostersP: null };
+  function newUid() {
+    const a = new Uint8Array(9); (window.crypto || window.msCrypto).getRandomValues(a);
+    return 'A' + Array.from(a, b => UIDCH[b % 36]).join('');
+  }
+  // gives the exam its uid once (never changed afterwards); true when one was added
+  function ensureUid(exam) { if (!exam || /^A[0-9A-Z]{9}$/.test(String(exam.uid || ''))) return false; exam.uid = newUid(); return true; }
+  const post = payload => Export.cloudPost(host.settings().cloudUrl, host.settings().cloudToken, payload);
+  // the exam definition as it goes to the registry: questions, keys, rubrics, guide, rules, instructions (no layout, roster, scans or local state)
+  const REG_DROP = ['layout', 'layoutSig', 'printedSig', 'keyHold', 'roster', 'curve', 'acceptHashes', 'acceptHashes16', 'fromRegistry', 'created', 'updated'];
+  function regExam(exam) {
+    const d = JSON.parse(JSON.stringify(exam));
+    REG_DROP.forEach(k => delete d[k]);
+    if (d.keyScan) {   // the written-answer key pictures travel as keyBoxes
+      d.keyScan.sa = {};
+      Object.values(d.keyScan.mc || {}).forEach(r => { if (r) delete r.crop; });
+    }
+    return d;
+  }
+  function keyBoxesOf(exam) {
+    const out = {}, sa = (exam.keyScan && exam.keyScan.sa) || {};
+    Object.keys(sa).forEach(q => { const v = sa[q]; if (typeof v === 'string' && v) out[q] = v.replace(/^data:[^,]*,/, ''); });
+    return out;
+  }
+  async function regSigs() { if (!reg.sigs) reg.sigs = (await DB.getKV('regsig', {})) || {}; return reg.sigs; }
+  // queue a registry update for an exam (sent a few seconds later, and only when its definition or key changed)
+  function regQueue(id) {
+    if (!id) return;
+    reg.dirty.add(id);
+    clearTimeout(reg.timer);
+    reg.timer = setTimeout(() => regFlush().catch(() => { }), REG_DEBOUNCE);
+  }
+  async function regFlush() {
+    clearTimeout(reg.timer);
+    if (!host || !host.cloudOk()) return;
+    const ids = [...reg.dirty]; reg.dirty.clear();
+    for (const id of ids) {
+      try { await regPushNow(id); } catch (err) { reg.dirty.add(id); clearTimeout(reg.timer); reg.timer = setTimeout(() => regFlush().catch(() => { }), RETRY); }
+    }
+  }
+  const sigOf = (def, keyBoxes) => U.fnv(JSON.stringify([def, keyBoxes])) + ':' + JSON.stringify(def).length;
+  // an exam copied from the registry: remember its signature so it is not sent straight back
+  async function regAdopt(exam) {
+    if (!exam || !exam.uid) return;
+    const sigs = await regSigs(); sigs[exam.uid] = sigOf(regExam(exam), keyBoxesOf(exam)); await DB.setKV('regsig', sigs);
+  }
+  async function regPushNow(id, force) {
+    const exam = await DB.get('exams', id);
+    if (!exam || !exam.uid || exam.keyHold) return { ok: true, skipped: true };   // a key waiting for confirmation is not shared yet
+    const def = regExam(exam), keyBoxes = keyBoxesOf(exam);
+    const sig = sigOf(def, keyBoxes);
+    const sigs = await regSigs();
+    if (!force && sigs[exam.uid] === sig) return { ok: true, skipped: true };
+    const kind = Layout.kindOf ? Layout.kindOf(exam) : (exam.kind || 'exam');
+    const key = exam.id + '|' + (exam.version || '');
+    const entry = {
+      uid: exam.uid, cls: exam.cls || '', kind, title: exam.title || '', version: exam.version || '', hash8: U.hash8(key), hash16: U.hash16(key),
+      pageCount: exam.layout ? exam.layout.pageCount : null,
+      source: exam.fromRegistry && exam.fromRegistry.source === 'class' ? 'class' : 'examtool', classItemId: (exam.fromRegistry && exam.fromRegistry.classItemId) || '', examId: exam.id, updated: new Date().toISOString()
+    };
+    def.updated = exam.updated || Date.now();
+    const r = await post({ action: 'regPut', entry, exam: def, keyBoxes });
+    sigs[exam.uid] = sig; await DB.setKV('regsig', sigs);
+    if (reg.index) { const row = Object.assign({}, entry, r.entry || {}); const k = reg.index.findIndex(x => x.uid === row.uid); if (k >= 0) reg.index[k] = row; else reg.index.unshift(row); }
+    return { ok: true, result: r };
+  }
+  // registry index (entries without the exam definitions): kept in memory, read again at most every 5 minutes, stored on this device for offline use
+  async function regIndex(force) {
+    if (!force && reg.index && Date.now() - reg.indexAt < REG_TTL) return reg.index;
+    if (!reg.index) { const c = await DB.getKV('regindex', null); if (c && Array.isArray(c.entries)) { reg.index = c.entries; reg.indexAt = Math.min(Number(c.at) || 0, Date.now() - REG_TTL + 1); } }
+    if (!force && reg.index && Date.now() - reg.indexAt < REG_TTL) return reg.index;
+    if (!host || !host.cloudOk()) return reg.index || [];
+    if (!reg.indexP) reg.indexP = (async () => {
+      try {
+        const r = await post({ action: 'regIndex' });
+        reg.index = Array.isArray(r.entries) ? r.entries : []; reg.indexAt = Date.now();
+        await DB.setKV('regindex', { at: reg.indexAt, entries: reg.index });
+      } catch (err) { console.warn('registry index', err); if (reg.index) reg.indexAt = Date.now() - REG_TTL + 60000; }   // offline: the stored copy, tried again in a minute
+      finally { reg.indexP = null; }
+      return reg.index || [];
+    })();
+    return reg.indexP;
+  }
+  async function regGet(uid) {
+    const r = await post({ action: 'regGet', uid });
+    if (!r.entry || !r.entry.exam) throw new Error('The shared registry has no exam ' + uid);
+    return r.entry;
+  }
+  // class rosters { cls: { cls, updated, students: [{ sid, name, email }] } }: read at most every 5 minutes, stored on this device
+  async function rosters(force) {
+    if (!force && reg.rosters && Date.now() - reg.rostersAt < REG_TTL) return reg.rosters;
+    if (!reg.rosters) { const c = await DB.getKV('rosters', null); if (c && c.rosters) { reg.rosters = c.rosters; reg.rostersAt = Math.min(Number(c.at) || 0, Date.now() - REG_TTL + 1); } }
+    if (!force && reg.rosters && Date.now() - reg.rostersAt < REG_TTL) return reg.rosters;
+    if (!host || !host.cloudOk()) return reg.rosters || {};
+    if (!reg.rostersP) reg.rostersP = (async () => {
+      try {
+        const r = await post({ action: 'rostersAll' });
+        reg.rosters = r.rosters && typeof r.rosters === 'object' ? r.rosters : {}; reg.rostersAt = Date.now();
+        await DB.setKV('rosters', { at: reg.rostersAt, rosters: reg.rosters });
+      } catch (err) { console.warn('rosters', err); if (reg.rosters) reg.rostersAt = Date.now() - REG_TTL + 60000; }
+      finally { reg.rostersP = null; }
+      return reg.rosters || {};
+    })();
+    return reg.rostersP;
+  }
+  const rostersNow = () => reg.rosters || {};
+
   function init(h) {
     host = h;
     DB.onWrite((store, id) => { devSaved(); markDirty(id); });
@@ -212,5 +327,8 @@ const Sync = (() => {
     render();
   }
 
-  return { init, render, devSaved, setDrive, pushNow, flush, list, entry, pull, start, showFor, quietly, pushedInfo, driveNewer, markDirty, stampOf, state: st, hhmm };
+  return {
+    init, render, devSaved, setDrive, pushNow, flush, list, entry, pull, start, showFor, quietly, pushedInfo, driveNewer, markDirty, stampOf, state: st, hhmm,
+    newUid, ensureUid, regAdopt, regQueue, regFlush, regPushNow, regIndex, regGet, rosters, rostersNow, post, regState: reg
+  };
 })();
