@@ -944,11 +944,22 @@
       onclick: ev => { ev.preventDefault(); ev.stopPropagation(); open(item, item.focus); } }, 'Grade');
   }
   const itemId = (k, raw) => typeof window.tItemId === 'function' ? window.tItemId(k, raw) : (k === 'hw' ? 'hw:' + raw : raw);
-  const titleOf = (id, fb) => { const it = window.ITEMS && window.ITEMS[id]; return (it && it.title) || fb; };
+  // the class pages keep their state private (only UAMAPI and UAMUSER are global), so titles come from the class server
+  let IT = null, itP = null;
+  function loadIt() { if (!itP) itP = call('items', {}).then(r => { IT = {}; ((r && r.items) || []).forEach(i => { IT[i.id] = i; }); return IT; }).catch(() => { itP = null; return {}; }); return itP; }
+  const titleOf = (id, fb) => { const it = (window.ITEMS && window.ITEMS[id]) || (IT && IT[id]); return (it && it.title) || fb; };
+  const KIND_H = { Homework: 'hw', Quizzes: 'quiz', Exams: 'exam' };
+  function curKind() {
+    const S = window.S;
+    if (S && S.tc) return S.tc;
+    const tcl = document.getElementById('tcl'); if (!tcl) return '';
+    const h = tcl.parentElement && tcl.parentElement.querySelector('h1');
+    return h ? KIND_H[h.textContent.trim()] || '' : '';
+  }
   function scanPage() {
     if (G.open || !isTeacher()) return;
-    const S = window.S || {};
-    const k = S.tc;
+    fab();
+    const k = curKind();
     if (/^(hw|quiz|exam)$/.test(k || '')) {
       document.querySelectorAll('tr[data-titem]').forEach(tr => {
         if (tr.querySelector('.egg-gbtn')) return;
@@ -956,17 +967,46 @@
         const id = itemId(k, tr.getAttribute('data-titem'));
         td.appendChild(gbtn({ id, kind: k, title: titleOf(id, td.textContent.trim()) }));
       });
+      const S = window.S || {};
       const h1 = document.querySelector('#titop h1');
       if (h1 && S.view === 'titem' && S.ti && !h1.querySelector('.egg-gbtn')) { const id = itemId(k, S.ti); h1.appendChild(gbtn({ id, kind: k, title: titleOf(id, h1.textContent.trim()) })); }
     }
     document.querySelectorAll('button[data-hg]').forEach(b => {   // homework submissions list: one row per student
       const tr = b.closest('tr'); if (!tr || tr.querySelector('.egg-gbtn') || !tr.cells[1]) return;
       const chT = tr.cells[1].textContent.trim(), em = tr.cells[0].querySelector('.dim');
-      const ch = (window.ALLCH || []).find(c => String(typeof window.chNo === 'function' ? window.chNo(c.id) : c.id) === chT);
-      if (!ch) return;
-      const id = 'hw:' + ch.id;
+      let chId = '';
+      if (window.ALLCH) { const ch = window.ALLCH.find(c => String(typeof window.chNo === 'function' ? window.chNo(c.id) : c.id) === chT); chId = ch ? ch.id : ''; }
+      else if (/^\d+$/.test(chT)) chId = 'ch' + chT;
+      if (!chId) return;
+      const id = 'hw:' + chId;
       b.insertAdjacentElement('afterend', gbtn({ id, kind: 'hw', title: titleOf(id, 'Homework ' + chT), focus: em ? em.textContent.trim() : '' }));
     });
+  }
+  // a Grader button always present in the teacher view: pick any homework, quiz or exam of this class
+  function fab() {
+    if (document.getElementById('egg-fab')) return;
+    const b = el('button', { id: 'egg-fab', class: 'btn pri', type: 'button', title: 'Grade homework, quizzes and exams of this class',
+      style: 'position:fixed;right:18px;bottom:18px;z-index:9000;box-shadow:0 2px 8px rgba(0,0,0,.25)', onclick: pick }, 'Grader');
+    document.body.appendChild(b);
+  }
+  async function pick() {
+    const old = document.getElementById('egg-pick'); if (old) { old.remove(); return; }
+    const box = el('div', { id: 'egg-pick', style: 'position:fixed;right:18px;bottom:64px;z-index:9001;background:#fff;border:1px solid #ccc;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.25);padding:10px;max-height:60vh;overflow:auto;min-width:260px;font:14px system-ui,sans-serif' }, el('div', { style: 'color:#666' }, 'Loading...'));
+    document.body.appendChild(box);
+    const it = await loadIt();
+    box.innerHTML = '';
+    const groups = [['hw', 'Homework'], ['quiz', 'Quizzes'], ['exam', 'Exams']];
+    const kindOf = i => i.kind === 'exam' ? 'exam' : (i.kind === 'homework' || /^hw:/.test(i.id)) ? 'hw' : 'quiz';
+    let any = false;
+    groups.forEach(([k, name]) => {
+      const list = Object.values(it).filter(i => kindOf(i) === k);
+      if (!list.length) return; any = true;
+      box.appendChild(el('div', { style: 'font-weight:600;margin:8px 0 4px' }, name));
+      list.forEach(i => box.appendChild(el('button', { type: 'button', style: 'display:block;width:100%;text-align:left;border:0;background:none;padding:5px 6px;cursor:pointer;border-radius:4px',
+        onmouseover: e => { e.currentTarget.style.background = '#eef5ef'; }, onmouseout: e => { e.currentTarget.style.background = 'none'; },
+        onclick: () => { box.remove(); open({ id: i.id, kind: k, title: i.title || i.id }); } }, i.title || i.id)));
+    });
+    if (!any) box.appendChild(el('div', { style: 'color:#666' }, 'No homework, quizzes or exams found.'));
   }
   let scanT = 0;
   function scanSoon() { clearTimeout(scanT); scanT = setTimeout(scanPage, 60); }
