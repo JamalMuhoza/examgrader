@@ -20,10 +20,22 @@
  *     -> { ok, result: { answer, rubric: [{ item, points }], confidence: 'high'|'medium'|'low', note } }
  *   { action: 'aiGrade', model, prompt, maxPoints, answerKey, rubric, presetComments: [...],
  *     examples: [{ imageB64, points, comment }], imageB64, keyImageB64 }
+ *     optional: guide (grading guide markdown, up to 30000 chars), instructions (teacher's note for this run, up to 2000 chars),
+ *     policy { attemptCredit (fraction of max, default 0.1), setupCredit (default 0.8) }
+ *     -> result also has verdict ('correct'|'partial'|'wrong'|'blank') and feedback; rubricItems may carry note; marks is always []
+ *   { action: 'aiGuide', model, title, course, questions: [{ n, prompt, max, key, rubric }], context (up to 60000 chars) } -> { ok, guide: markdown }
  *   keyImageB64 (optional): the teacher's answer-key copy of the same answer box (model answer + rubric written in it).
  *   { action: 'aiExtract', model, text, images: [jpegB64, ...] (optional, max 8), figures: [{ id, where }] (optional), part, parts }
  *   Reads exam questions from a teacher's document text and/or page images and returns them verbatim:
  *   { ok, result: { title, mc: [{ number, stem, choices: [..], correct: index|null, points, stemFigures: [id], choiceFigures: [{ choice, figure }] }], sa: [{ number, prompt, points, key, rubric, lines }] } }
+ * Shared grader (Dec 2026), folder "Exam Tool/Shared" (see the section "shared grader registry" below):
+ *   { action: 'regPut', entry: { uid, cls, kind, title, version, pageCount, source, classItemId }, exam, keyBoxes } -> { ok, uid, fileId, entry, dups }
+ *   { action: 'regIndex' } -> { ok, entries: [ index entries, newest first ] }
+ *   { action: 'regGet', uid } -> { ok, entry: { ...index fields, exam, keyBoxes } }
+ *   { action: 'rosterGet', cls } -> { ok, roster: { cls, updated, students: [{ sid, name, email }] } | null }
+ *   { action: 'rostersAll' } -> { ok, rosters: { <cls>: roster } }
+ *   { action: 'resultsPut', cls, uid, title, kind, max, rows: [...], pdfs: { <sid|email|name>: pdfB64 } } -> { ok, fileId, rows, pdfs }
+ *   { action: 'resultsGet', cls, uid? } -> { ok, results: doc } (with uid) or { ok, results: [doc, ...] }
  * Responses: JSON { ok: true, ... } or { ok: false, error }.
  *
  * Script properties (Project Settings > Script properties):
@@ -54,7 +66,14 @@ function doPost(e) {
     if (req.action === 'aiGrade') return out_(aiGrade_(req));
     if (req.action === 'aiExtract') return out_(aiExtract_(req));
     if (req.action === 'aiKey') return out_(aiKey_(req));
+    if (req.action === 'aiGuide') return out_(aiGuide_(req));
     if (req.action === 'aiName') return out_(aiName_(req));
+    // shared grader reads: no lock (the files are replaced whole, a read sees the old or the new version)
+    if (req.action === 'regIndex') return out_(regIndex_());
+    if (req.action === 'regGet') return out_(regGet_(req));
+    if (req.action === 'rosterGet') return out_(rosterGet_(req));
+    if (req.action === 'rostersAll') return out_(rostersAll_());
+    if (req.action === 'resultsGet') return out_(resultsGet_(req));
     var lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
@@ -65,6 +84,8 @@ function doPost(e) {
         case 'saveExam': return out_(saveExam_(req));
         case 'listExams': return out_(listExams_());
         case 'loadExam': return out_(loadExam_(req));
+        case 'regPut': return out_(regPut_(req));
+        case 'resultsPut': return out_(resultsPut_(req));
         default: return out_({ ok: false, error: 'Unknown action: ' + req.action });
       }
     } finally { lock.releaseLock(); }
@@ -214,19 +235,21 @@ function saveGrades_(req) {
   var ss = book_();
   var tab = examName_(req.exam).replace(/[\[\]\*\?\/\\:]/g, ' ').slice(0, 95);
   var sh = ss.getSheetByName(tab) || ss.insertSheet(tab);
-  // update rows by Student ID (column "Student ID"), append new ones
-  var idCol = header.indexOf('Student ID');
+  // rows are written in the order sent (the app sends roster order); rows already on the sheet that are not in this save follow them.
+  // Match key: 'Student ID' (older sheets), else 'Email', else 'Name' (new gradebook: Name, Email, Exam grade (%), Total points, Curve/extra, MC subtotal, items)
+  var keyCol = header.indexOf('Student ID'), keyName = 'Student ID';
+  if (keyCol < 0) { keyCol = header.indexOf('Email'); keyName = 'Email'; }
+  if (keyCol < 0) { keyCol = header.indexOf('Name'); keyName = 'Name'; }
   var data = sh.getLastRow() > 0 ? sh.getRange(1, 1, sh.getLastRow(), Math.max(sh.getLastColumn(), 1)).getValues() : [];
-  var existing = {};
-  if (data.length > 1 && idCol >= 0 && String(data[0][idCol]) === 'Student ID') {
-    for (var r = 1; r < data.length; r++) existing[String(data[r][idCol])] = r;
-  } else { data = [header]; }
-  data[0] = header;
-  rows.forEach(function (row) {
-    var key = idCol >= 0 ? String(row[idCol]) : '';
-    if (key && existing[key] !== undefined) data[existing[key]] = row;
-    else { data.push(row); if (key) existing[key] = data.length - 1; }
-  });
+  var keyOf = function (row) { return keyCol >= 0 ? String(row[keyCol] === null || row[keyCol] === undefined ? '' : row[keyCol]).trim().toLowerCase() : ''; };
+  var sentKeys = {};
+  rows.forEach(function (row) { var k = keyOf(row); if (k) sentKeys[k] = true; });
+  var out = [header];
+  rows.forEach(function (row) { out.push(row); });
+  if (data.length > 1 && keyCol >= 0 && String(data[0][keyCol]) === keyName) {
+    for (var r = 1; r < data.length; r++) { var k0 = keyOf(data[r]); if (k0 && !sentKeys[k0]) out.push(data[r]); }
+  }
+  data = out;
   var width = header.length;
   data = data.map(function (row) { var x = row.slice(0, width); while (x.length < width) x.push(''); return x; });
   sh.clearContents();
@@ -241,17 +264,25 @@ function saveGrades_(req) {
 // "All exams" tab: one row per student (matched by Student ID, else by name), one % and one pts column per exam tab, and the average.
 // Rebuilt from the per-exam tabs each time; green (high) - yellow (50) - red (low) colour scale on the percent columns.
 function updateAllExams_(ss) {
-  var exams = [], people = {}, order = [];
+  var exams = [], people = {}, order = [], hasIds = false;
   ss.getSheets().forEach(function (sh) {
     var name = sh.getName();
     if (name === ALL_TAB || sh.getLastRow() < 2) return;
     var data = sh.getRange(1, 1, sh.getLastRow(), Math.max(sh.getLastColumn(), 1)).getValues();
     var h = data[0].map(String);
     var iId = h.indexOf('Student ID'), iName = h.indexOf('Name (roster)'), iPct = h.indexOf('Percent'), iTot = h.indexOf('Total');
-    if (iId < 0 || iPct < 0) return;
+    var iEmail = h.indexOf('Email');
+    if (iName < 0) iName = h.indexOf('Name');
+    if (iPct < 0) iPct = h.indexOf('Exam grade (%)');
+    if (iTot < 0) iTot = h.indexOf('Total points');
+    if (iId < 0 && iEmail < 0) return;
+    if (iId >= 0) hasIds = true;
+    if (iPct < 0) return;
     var ei = exams.length; exams.push(name);
     for (var r = 1; r < data.length; r++) {
-      var id = String(data[r][iId] === null || data[r][iId] === undefined ? '' : data[r][iId]).trim();
+      var idc = iId >= 0 ? iId : iEmail;
+      var id = String(data[r][idc] === null || data[r][idc] === undefined ? '' : data[r][idc]).trim();
+      if (iId < 0) id = id.toLowerCase();
       var nm = iName >= 0 ? String(data[r][iName] || '').trim() : '';
       var key = id || (nm ? 'name:' + nm.toLowerCase() : '');
       if (!key) continue;
@@ -261,7 +292,7 @@ function updateAllExams_(ss) {
       people[key].v[ei] = { pct: data[r][iPct] === '' || !isFinite(pct) ? '' : pct, pts: iTot >= 0 ? data[r][iTot] : '' };
     }
   });
-  var header = ['Student ID', 'Name', 'Average %'];
+  var header = [hasIds ? 'Student ID' : 'Email', 'Name', 'Average %'];
   exams.forEach(function (n) { header.push(n + ' %', n + ' pts'); });
   order.sort(function (a, b) { return (people[a].name || '~').toLowerCase() < (people[b].name || '~').toLowerCase() ? -1 : 1; });
   var rows = order.map(function (k) {
@@ -421,24 +452,34 @@ function aiModels_() {
 }
 
 var AI_RULES = [
-  'You are assisting a teacher who grades handwritten answers on paper exams. Your grade is applied as a draft grade; the teacher can review and correct it before approving.',
+  'You are assisting a teacher who grades handwritten answers on paper exams. Your grade is applied as a draft grade; the teacher can review and correct it before approving. Be fair: a student who knows the material must not lose points because the key lists fewer answers than the student gave or because the writing is in a different form.',
+  'PRIORITY OF SOURCES: (1) TEACHER INSTRUCTIONS FOR THIS RUN, if given, override everything else below for this request. (2) A "## Teacher rules" section in the GRADING GUIDE, if present, is the teacher\'s standing rules and ranks next, above the rest of the guide. (3) The GRADING GUIDE and the CLASS CONTEXT are the standard for what is correct, what is accepted and how points are split. (4) The key image / typed key and rubric. (5) Your own subject knowledge.',
   'If an ANSWER KEY AND RUBRIC image is given, it is the teacher\'s own key copy of this answer box: it contains the model answer and the grading rubric (points per element). Read it first and grade the student answer against it; it takes precedence over any typed answer key or rubric. Award points only for what the student wrote in the student image, never for the content of the key image itself.',
-  'Grade ONLY what is actually written in the answer image. Do not give credit for ideas the student did not write, and do not guess or infer text you cannot read.',
-  'If the answer is blank, crossed out entirely, or unreadable, set legible=false, points=0, confidence="low" and say so briefly in the comment.',
-  'Use the rubric (from the key image and/or the typed rubric): award each rubric element only when it is clearly present. points must equal the sum of rubricItems earned, between 0 and the maximum, in steps of 0.5.',
+  'Grade ONLY what is actually written or drawn in the answer image. Do not give credit for ideas the student did not write, and do not guess or infer text you cannot read.',
+  'ANY CORRECT ANSWER COUNTS. A key list is a set of examples, not the only accepted answers. When the question asks for "N differences", "N examples", "N steps", "name N ..." and the student gives N correct items, give full credit even if some or all of them are not on the key. Use your biochemistry and chemistry knowledge and the grading guide to decide whether an item is correct. Accept the class\'s wording, standard textbook wording and any equivalent wording, spelling variants and abbreviations. Never mark a correct statement wrong because it is not in the key.',
+  'READ DRAWINGS AS MEANING. Arrows, labels, boxes, diagrams, tables and sketches carry meaning: an arrow pointing into a process (for example "endothermic -> energy in", or energy drawn entering the system) means energy enters; an arrow pointing out means energy is released. Interpret what the student drew and wrote together before deciding that something is missing. Do not give 0 because you could not see a sentence when a labelled arrow or diagram shows the idea.',
+  'DISTRIBUTE POINTS EVENLY. Split the maximum points evenly across the rubric elements (for example 5 points over 5 required items is 1 point each; 10 points over 5 parts is 2 each), unless the key, the rubric or the grading guide states a different split. Do not give one element most of the points and do not take off more than the element is worth. points must equal the sum of rubricItems earned, between 0 and the maximum, in steps of 0.5.',
+  'SETUP CREDIT. When the student uses the correct method, equation or setup and substitutes the right numbers or values and only the final number, rounding or unit is wrong, they keep most of the credit: award the share of the points given as SETUP CREDIT in the POLICY line (default 80 percent of the points for that part) and take off only the final-answer portion. Do not cut such an answer in half. A wrong equation or wrong setup does not get setup credit.',
+  'ATTEMPT CREDIT. The teacher told students that anything written earns some credit. Any answer with writing or a drawing that is not blank earns at least the ATTEMPT CREDIT points shown in the POLICY line, even if it is entirely wrong. Never give a non-blank attempt 0.',
+  'BLANK ANSWERS GET 0. If the answer box is empty (no writing, no drawing, only printed labels, stray marks or smudges), or crossed out entirely, or completely unreadable, set verdict="blank", legible=false, points=0, confidence="low", feedback="" and comment="". A blank answer never gets attempt credit. Do not describe a blank box as incomplete.',
+  'verdict: "correct" when the answer earns full or essentially full credit; "partial" when some required elements are right and some are missing or wrong; "wrong" when the content is incorrect or does not answer the question; "blank" only for an empty or unreadable box. An answer that is complete but wrong is "wrong", never "incomplete". Do not call an answer incomplete unless required elements are really missing, and then name them.',
+  'feedback: when verdict is "partial" or "wrong", one short note to the student of at most about 25 words that says exactly what is wrong or missing AND gives the correct word, equation, unit, value or fact they missed (for example "Product is NADH, not NAD+; the unit is kJ/mol."). Be specific to this answer. NEVER write the bare phrase "Incomplete answer" or "Show your work" as feedback. When verdict is "correct", feedback may be empty. When blank, feedback is empty.',
+  'Use the rubric (from the key image and/or the typed rubric): award each rubric element only when it is clearly present, and give each rubricItems entry a short note (a few words) saying why it earned or lost its points.',
   'Be aware of chemistry and biochemistry notation: subscripts and superscripts (H2O, Ca2+, 10^-5), charges, arrows (->, <=>), states (s), (l), (g), (aq), significant figures, units, structural sketches, graphs with labelled axes. Accept equivalent correct notation; check units and balancing when the rubric asks for them.',
-  'comment: one short sentence in the teacher\'s voice addressed to the student (at most about 12 words). If one of the preset comments fits, use it exactly, word for word.',
+  'comment: one short sentence in the teacher\'s voice addressed to the student (at most about 12 words). If one of the preset comments fits, use it exactly, word for word. Never use "Incomplete answer".',
+  'marks: always return an empty list. The app places its own check or cross.',
   'confidence: "high" only when the handwriting is clear and the rubric applies unambiguously; otherwise "medium" or "low".',
-  'marks: up to 6 pen marks the teacher could place on the answer image: "check" next to a correct step, "cross" next to an error, "circle" around an error, "underline" under a key phrase. x and y are fractions (0 to 1) of the answer image width and height: the centre for check, cross and circle, the left start point for underline. w and h are optional fractions (circle size, underline length). Put marks on or beside the writing they refer to, never outside the image.',
   'The teacher-graded examples (if any) show how this teacher applies the rubric; match their strictness.',
-  'CLASS CONTEXT (if given) is what the teacher taught in this course for this question: the terms, lists, steps, drawings and examples used in class. Treat it as the standard: accept answers that match it (also in the class\'s own wording or order), do not require details the class did not cover, and do not give credit for statements that contradict it.'
+  'GRADING GUIDE (if given) is the teacher\'s document for this exam: what full credit looks like, all acceptable answers and alternatives, common errors and what they cost, how partial credit is split. CLASS CONTEXT (if given) is what the teacher taught for this question. Treat both as the standard: accept answers that match them (also in the class\'s own wording or order), do not require details the class did not cover, and do not give credit for statements that contradict them. Where the guide lists acceptable answers, any other answer that is correct in the subject still counts.'
 ].join('\n');
 
 var AI_SCHEMA = {
   type: 'OBJECT',
   properties: {
+    verdict: { type: 'STRING', enum: ['correct', 'partial', 'wrong', 'blank'] },
     points: { type: 'NUMBER' },
-    rubricItems: { type: 'ARRAY', items: { type: 'OBJECT', properties: { item: { type: 'STRING' }, earned: { type: 'NUMBER' }, max: { type: 'NUMBER' } }, required: ['item', 'earned', 'max'] } },
+    rubricItems: { type: 'ARRAY', items: { type: 'OBJECT', properties: { item: { type: 'STRING' }, earned: { type: 'NUMBER' }, max: { type: 'NUMBER' }, note: { type: 'STRING' } }, required: ['item', 'earned', 'max'] } },
+    feedback: { type: 'STRING' },
     comment: { type: 'STRING' },
     legible: { type: 'BOOLEAN' },
     confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
@@ -446,8 +487,22 @@ var AI_SCHEMA = {
       type: { type: 'STRING', enum: ['check', 'cross', 'circle', 'underline'] },
       x: { type: 'NUMBER' }, y: { type: 'NUMBER' }, w: { type: 'NUMBER' }, h: { type: 'NUMBER' } }, required: ['type', 'x', 'y'] } }
   },
-  required: ['points', 'rubricItems', 'comment', 'legible', 'confidence', 'marks']
+  required: ['verdict', 'points', 'rubricItems', 'feedback', 'comment', 'legible', 'confidence']
 };
+
+// attempt credit in points: fraction of max, rounded down to 0.5, at least 0.5 when max > 0
+function policy_(p) {
+  p = p && typeof p === 'object' ? p : {};
+  var a = Number(p.attemptCredit), s = Number(p.setupCredit);
+  if (!isFinite(a) || a < 0) a = 0.1;
+  if (!isFinite(s) || s < 0) s = 0.8;
+  return { attemptCredit: Math.min(1, a), setupCredit: Math.min(1, s) };
+}
+function attemptPoints_(max, pol) {
+  if (!(max > 0)) return 0;
+  var v = Math.floor(max * pol.attemptCredit * 2) / 2;
+  return Math.min(max, Math.max(0.5, v));
+}
 
 function aiGrade_(req) {
   var key = geminiKey_();
@@ -458,18 +513,23 @@ function aiGrade_(req) {
   var gemma = /gemma/i.test(model);
   var presets = (req.presetComments || []).map(String).filter(function (c) { return c.trim(); }).slice(0, 30);
   var keyImg = req.keyImageB64 ? String(req.keyImageB64) : '';
+  var pol = policy_(req.policy), attempt = attemptPoints_(max, pol);
+  var guide = String(req.guide || '').trim().slice(0, 30000), instr = String(req.instructions || '').trim().slice(0, 2000);
   var ctx = [
     'QUESTION: ' + String(req.prompt || '(not given)'),
     'MAXIMUM POINTS: ' + max,
     'ANSWER KEY / MODEL ANSWER: ' + (String(req.answerKey || '').trim() || (keyImg ? '(see the ANSWER KEY AND RUBRIC image)' : '(none given; use your subject knowledge)')),
     'RUBRIC: ' + (String(req.rubric || '').trim() || (keyImg ? '(see the ANSWER KEY AND RUBRIC image)' : '(none given; award points for correctness and completeness)')),
     'PRESET COMMENTS: ' + (presets.length ? presets.map(function (c) { return '"' + c + '"'; }).join('; ') : '(none)'),
-    'CLASS CONTEXT (what was taught in class): ' + (String(req.context || '').trim().slice(0, 8000) || '(none given)')
+    'CLASS CONTEXT (what was taught in class): ' + (String(req.context || '').trim().slice(0, 8000) || '(none given)'),
+    'POLICY: ATTEMPT CREDIT = ' + attempt + ' points (the minimum for any non-blank answer); SETUP CREDIT = ' + Math.round(pol.setupCredit * 100) + ' percent of the points for a part whose method, equation and setup are correct but whose final answer is wrong; a blank answer gets 0.'
   ].join('\n');
   var parts = [];
   if (gemma) parts.push({ text: AI_RULES + '\n\nReply with ONLY one JSON object, no other text, with exactly these keys: ' +
-    '{"points": number, "rubricItems": [{"item": string, "earned": number, "max": number}], "comment": string, "legible": boolean, ' +
-    '"confidence": "high"|"medium"|"low", "marks": [{"type": "check"|"cross"|"circle"|"underline", "x": number, "y": number, "w": number, "h": number}]}' });
+    '{"verdict": "correct"|"partial"|"wrong"|"blank", "points": number, "rubricItems": [{"item": string, "earned": number, "max": number, "note": string}], "feedback": string, "comment": string, "legible": boolean, ' +
+    '"confidence": "high"|"medium"|"low", "marks": []}' });
+  if (instr) parts.push({ text: 'TEACHER INSTRUCTIONS FOR THIS RUN (these override every other rule and the guide):\n' + instr });
+  if (guide) parts.push({ text: 'GRADING GUIDE (the teacher\'s standard for this exam; use the section for this question; a "## Teacher rules" section here has top priority after the teacher instructions):\n' + guide });
   parts.push({ text: ctx });
   (req.examples || []).slice(0, 4).forEach(function (ex, i) {
     if (!ex || !ex.imageB64) return;
@@ -500,7 +560,61 @@ function aiGrade_(req) {
   if (!text) return { ok: false, error: 'Gemini returned no answer' + (cand && cand.finishReason ? ' (finish reason ' + cand.finishReason + ')' : '') };
   var obj = extractJson_(text);
   if (!obj) return { ok: false, error: 'Could not read JSON from the model reply: ' + text.slice(0, 160) };
-  return { ok: true, result: normalizeAi_(obj, max), usage: data.usageMetadata || null, model: model };
+  return { ok: true, result: normalizeAi_(obj, max, pol), usage: data.usageMetadata || null, model: model };
+}
+
+// ======================= grading guide from the exam questions and the class material =======================
+var GUIDE_RULES = [
+  'You write a grading guide (markdown) that a grader or an AI teaching assistant will use to grade handwritten answers on one exam fairly. You receive the exam title, course, the written questions with their maximum points, key and rubric, and the class material text (chapter notes, slides, lists, terms taught).',
+  'Use "## Q<n>" for each question (n = the question number given), in the order given, then these items in short bullet lists:',
+  '- Full credit: what a full-credit answer contains.',
+  '- Acceptable answers: ALL acceptable answers and alternative wordings, from the class material and your subject knowledge. For questions that ask for "N differences", "N examples", "N steps" or similar, give a LONG list (at least twice N items when the subject has that many) and say that the key list is only examples and any other correct item earns the point. Include accepted notation, synonyms, abbreviations and diagrams or arrows that show the same idea.',
+  '- Common errors: typical wrong answers and how many points each costs.',
+  '- Partial credit: the steps and how the points are split. Split the maximum evenly across the required elements unless the key says otherwise. For calculations: correct equation, correct setup with the right numbers, correct final answer with units; correct method with only a wrong final number keeps most of the credit (about 80 percent).',
+  '- Attempt and blank: any non-blank attempt earns the attempt credit (0.5 of 5 points, 1 of 10 points); a blank answer earns 0.',
+  '- Show when wrong: the exact correct answer (word, equation, unit or value) the feedback should give the student.',
+  'Start the guide with a short "# Grading guide" title line and a "## General rules" section: accept any correct answer even if not listed; read arrows, labels and diagrams as meaning; distribute points evenly; setup credit; attempt credit; blank gets 0; feedback names what is wrong and gives the correct answer; complete but wrong is wrong, not incomplete.',
+  'Stay faithful to the class material: use its terms and examples, do not require content it does not cover, and do not contradict it. Do not invent questions. Plain text and markdown only, no tables.'
+].join('\n');
+
+var GUIDE_SCHEMA = { type: 'OBJECT', properties: { guide: { type: 'STRING' } }, required: ['guide'] };
+
+function aiGuide_(req) {
+  var key = geminiKey_();
+  var model = String(req.model || '').replace(/^models\//, '');
+  if (!/^[\w.\-]+$/.test(model)) return { ok: false, error: 'No valid model name given' };
+  var qs = (Array.isArray(req.questions) ? req.questions : []).slice(0, 120).filter(function (q) { return q && String(q.prompt || '').trim(); });
+  if (!qs.length) return { ok: false, error: 'questions are required' };
+  var gemma = /gemma/i.test(model);
+  var lines = qs.map(function (q, i) {
+    var n = String(q.n === undefined || q.n === null || q.n === '' ? (i + 1) : q.n);
+    return ['Q' + n + ' (' + (Number(q.max) || 0) + ' points)', 'QUESTION: ' + String(q.prompt).trim().slice(0, 1500),
+      'KEY: ' + (String(q.key || '').trim().slice(0, 1500) || '(none)'), 'RUBRIC: ' + (String(q.rubric || '').trim().slice(0, 1000) || '(none)')].join('\n');
+  });
+  var parts = [];
+  if (gemma) parts.push({ text: GUIDE_RULES + '\n\nReply with ONLY one JSON object, no other text: {"guide": string}' });
+  parts.push({ text: 'WRITE THE GRADING GUIDE FOR THIS EXAM.\nEXAM: ' + String(req.title || '(untitled)').slice(0, 200) + '\nCOURSE: ' + String(req.course || '(not given)').slice(0, 200) +
+    '\nNUMBER OF WRITTEN QUESTIONS: ' + qs.length + '\n\nWRITTEN QUESTIONS:\n' + lines.join('\n\n') +
+    '\n\nCLASS MATERIAL (what was taught in class):\n' + (String(req.context || '').trim().slice(0, 60000) || '(none given; use your subject knowledge)') });
+  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0.2 } };
+  if (!gemma) {
+    body.systemInstruction = { parts: [{ text: GUIDE_RULES }] };
+    body.generationConfig.responseMimeType = 'application/json';
+    body.generationConfig.responseSchema = GUIDE_SCHEMA;
+    body.generationConfig.maxOutputTokens = 32000;
+  }
+  var res = UrlFetchApp.fetch(GEMINI_BASE + 'models/' + model + ':generateContent?key=' + encodeURIComponent(key), {
+    method: 'post', contentType: 'application/json', payload: JSON.stringify(body), muteHttpExceptions: true
+  });
+  var code = res.getResponseCode(), data = parseJson_(res.getContentText());
+  if (code !== 200) return apiError_(code, data, res);
+  if (data.promptFeedback && data.promptFeedback.blockReason) return { ok: false, error: 'Gemini blocked the request: ' + data.promptFeedback.blockReason };
+  var cand = (data.candidates || [])[0];
+  var text = cand && cand.content && cand.content.parts ? cand.content.parts.map(function (p) { return p.text || ''; }).join('') : '';
+  if (!text) return { ok: false, error: 'Gemini returned no answer' + (cand && cand.finishReason ? ' (finish reason ' + cand.finishReason + ')' : '') };
+  var obj = extractJson_(text), guide = obj && typeof obj.guide === 'string' ? obj.guide.trim() : '';
+  if (!guide) return { ok: false, error: 'Could not read a guide from the model reply' + (cand && cand.finishReason === 'MAX_TOKENS' ? ' (reply too long: try fewer questions or less class material)' : '') + ': ' + text.slice(0, 160) };
+  return { ok: true, guide: guide.slice(0, 60000), usage: data.usageMetadata || null, model: model, truncated: !!(cand && cand.finishReason === 'MAX_TOKENS') };
 }
 
 // ======================= AI proposal of an answer key from the students' written work =======================
@@ -706,26 +820,34 @@ function extractJson_(text) {
 function clamp01_(v) { v = Number(v); return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0; }
 function half_(v, max) { v = Number(v); if (!isFinite(v)) v = 0; return Math.max(0, Math.min(max, Math.round(v * 2) / 2)); }
 
-function normalizeAi_(o, max) {
-  var legible = o.legible !== false;
+function normalizeAi_(o, max, policy) {
+  o = o || {};
+  var pol = policy_(policy), attempt = attemptPoints_(max, pol);
+  var verdict = ['correct', 'partial', 'wrong', 'blank'].indexOf(o.verdict) >= 0 ? o.verdict : '';
+  var blank = verdict === 'blank' || o.legible === false;
   var conf = ['high', 'medium', 'low'].indexOf(o.confidence) >= 0 ? o.confidence : 'low';
   var items = (Array.isArray(o.rubricItems) ? o.rubricItems : []).slice(0, 12).map(function (r) {
     var m = Math.max(0, Number(r && r.max) || 0);
-    return { item: String((r && r.item) || '').slice(0, 160), earned: Math.max(0, Math.min(m || max, Number(r && r.earned) || 0)), max: m };
+    var it = { item: String((r && r.item) || '').slice(0, 160), earned: Math.max(0, Math.min(m || max, Number(r && r.earned) || 0)), max: m };
+    var note = String((r && r.note) || '').trim().slice(0, 80);
+    if (note) it.note = note;
+    return it;
   });
-  var marks = (Array.isArray(o.marks) ? o.marks : []).filter(function (m) {
-    return m && ['check', 'cross', 'circle', 'underline'].indexOf(m.type) >= 0;
-  }).slice(0, 8).map(function (m) {
-    var x = { type: m.type, x: clamp01_(m.x), y: clamp01_(m.y) };
-    if (m.w !== undefined && m.w !== null) x.w = clamp01_(m.w);
-    if (m.h !== undefined && m.h !== null) x.h = clamp01_(m.h);
-    return x;
-  });
-  var points = legible ? half_(o.points, max) : 0;
-  return {
-    points: points, rubricItems: items, comment: String(o.comment || '').trim().slice(0, 200),
-    legible: legible, confidence: legible ? conf : 'low', marks: legible ? marks : []
-  };
+  if (blank) {
+    return { points: 0, verdict: 'blank', rubricItems: items, comment: '', feedback: '', legible: false, confidence: 'low', marks: [] };
+  }
+  var points = Math.max(half_(o.points, max), attempt);
+  if (!verdict) verdict = points >= max ? 'correct' : (points > attempt ? 'partial' : 'wrong');
+  var feedback = String(o.feedback || '').trim().slice(0, 240), comment = String(o.comment || '').trim().slice(0, 200);
+  var bare = function (t) { return /^\s*incomplete(\s+answer)?\s*[.!]?\s*$/i.test(t); };
+  var missing = '';
+  if (verdict !== 'correct') {
+    var missed = items.filter(function (r) { return r.earned < r.max; }).map(function (r) { return r.item.replace(/[.\s]+$/, ''); }).filter(String);
+    missing = missed.length ? ('Missing or wrong: ' + missed.join('; ')).slice(0, 240) : 'Not correct. Compare with the answer key.';
+  }
+  if (bare(feedback) || (!feedback && verdict !== 'correct')) feedback = missing;
+  if (bare(comment)) comment = feedback ? feedback.slice(0, 200) : '';
+  return { points: points, verdict: verdict, rubricItems: items, comment: comment, feedback: feedback, legible: true, confidence: conf, marks: [] };
 }
 
 function apiError_(code, body, res) {
@@ -776,4 +898,262 @@ function aiName_(req) {
   var match = String(obj.match || '');
   if (match && names.indexOf(match) < 0) match = '';
   return { ok: true, result: { name: String(obj.name || '').slice(0, 80), match: match, confidence: ['high', 'medium', 'low'].indexOf(obj.confidence) >= 0 ? obj.confidence : 'low' } };
+}
+
+
+// ======================= shared grader registry (Exam Tool/Shared, Dec 2026) =======================
+// The Exam Tool server and the 4 class servers (same Google account) read and write one Drive folder "Exam Tool/Shared":
+//   registry/<uid>.json        one assignment version: index fields + exam (EGLib definition with keys) + keyBoxes
+//   registry/index.json        index written by this server (uid entries without exam/keyBoxes, plus fileId and examId)
+//   registry/index_<cls>.json  index written by that class server (Apps Script locks do not reach across projects,
+//                              so every server owns one index file; regIndex merges them)
+//   rosters/<cls>.json         { cls, updated, students: [{ sid, name, email }] } written by the class server
+//   results/<cls>/<uid>.json   graded results for a class, written here; results/<cls>/pdf/ holds the graded PDFs
+// The folder id is cached in the script property SHARED_ID.
+
+var SHARED_FOLDER = 'Shared';
+var SHARED_CLASSES = ['iob', 'bio1', 'introchem', 'biochem2'];
+var SHARED_UID_RE = /^A[0-9A-Z]{9}$/;
+var MAX_REG_BYTES = 20 * 1024 * 1024;        // one registry file (exam + key pictures)
+var MAX_RESULTS_PDF_B64 = 45 * 1024 * 1024;  // PDFs in one resultsPut request (Apps Script takes about 50 MB per request)
+
+function sharedFnv_(str) {
+  var h = 0x811c9dc5;
+  for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h >>> 0;
+}
+// same as U.hash8 in js/util.js (top page code)
+function sharedHash8_(str) { var h = sharedFnv_(str); return ((h >>> 24) ^ (h >>> 16) ^ (h >>> 8) ^ h) & 255; }
+// same as U.hash16 in js/util.js (bottom page code): FNV-1a over the UTF-8 bytes, folded to 16 bits
+function sharedHash16_(str) {
+  var b = [];
+  for (var i = 0; i < str.length; i++) {
+    var c = str.charCodeAt(i);
+    if (c >= 0xd800 && c < 0xdc00 && i + 1 < str.length) { var d = str.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } }
+    if (c < 0x80) b.push(c);
+    else if (c < 0x800) b.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) b.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else b.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  var h = 0x811c9dc5;
+  for (var j = 0; j < b.length; j++) { h ^= b[j]; h = Math.imul(h, 0x01000193) >>> 0; }
+  return ((h >>> 16) ^ (h & 0xffff)) >>> 0;
+}
+
+// oldest folder of that name inside parent (several servers may race to create it; all of them pick the oldest)
+function sharedSub_(parent, name) {
+  var it = parent.getFoldersByName(name), best = null;
+  while (it.hasNext()) {
+    var f = it.next();
+    if (f.isTrashed && f.isTrashed()) continue;
+    if (!best || (f.getDateCreated && best.getDateCreated && f.getDateCreated() < best.getDateCreated())) best = f;
+  }
+  return best || parent.createFolder(name);
+}
+// "Exam Tool/Shared": cached id; otherwise the oldest "Shared" in any "Exam Tool" folder; otherwise created in the Exam Tool folder
+function sharedDir_() {
+  var p = PropertiesService.getScriptProperties(), id = p.getProperty('SHARED_ID');
+  if (id) {
+    try { var f = DriveApp.getFolderById(id); if (!(f.isTrashed && f.isTrashed())) return f; } catch (e) { /* look it up again */ }
+  }
+  var best = null, roots = DriveApp.getFoldersByName(ROOT_FOLDER);
+  while (roots.hasNext()) {
+    var r = roots.next();
+    if (r.isTrashed && r.isTrashed()) continue;
+    var it = r.getFoldersByName(SHARED_FOLDER);
+    while (it.hasNext()) {
+      var s = it.next();
+      if (s.isTrashed && s.isTrashed()) continue;
+      if (!best || (s.getDateCreated && best.getDateCreated && s.getDateCreated() < best.getDateCreated())) best = s;
+    }
+  }
+  if (!best) best = folder_(null, ROOT_FOLDER).createFolder(SHARED_FOLDER);
+  p.setProperty('SHARED_ID', best.getId());
+  return best;
+}
+function sharedPath_(names) { var f = sharedDir_(); names.forEach(function (n) { f = sharedSub_(f, n); }); return f; }
+
+// newest non-trashed file of that name: { file, data } or null
+function sharedRead_(dir, name) {
+  var it = dir.getFilesByName(name), best = null;
+  while (it.hasNext()) {
+    var f = it.next();
+    if (f.isTrashed && f.isTrashed()) continue;
+    if (!best || f.getLastUpdated() > best.getLastUpdated()) best = f;
+  }
+  if (!best) return null;
+  var data = null;
+  try { data = JSON.parse(best.getBlob().getDataAsString('UTF-8')); } catch (e) { data = null; }
+  return { file: best, data: data };
+}
+function sharedWrite_(dir, name, obj) {
+  var text = typeof obj === 'string' ? obj : JSON.stringify(obj), old = sharedRead_(dir, name);
+  if (old) { old.file.setContent(text); return old.file; }
+  return dir.createFile(name, text, 'application/json');
+}
+// files are never deleted: a replaced file moves to "Old versions" next to it
+function sharedRetire_(file, dir) {
+  try { file.moveTo(sharedSub_(dir, 'Old versions')); } catch (e) { /* leave it */ }
+}
+
+function sharedCls_(v, allowEmpty) {
+  var c = String(v == null ? '' : v);
+  if (!c && allowEmpty) return '';
+  return SHARED_CLASSES.indexOf(c) >= 0 ? c : null;
+}
+
+// every index file merged: one entry per uid (newest wins); class entries marked linked only add their class item to the Exam Tool entry
+function regIndexAll_(dir) {
+  var base = {}, links = [];
+  ['index.json'].concat(SHARED_CLASSES.map(function (c) { return 'index_' + c + '.json'; })).forEach(function (n) {
+    var r = sharedRead_(dir, n);
+    (r && Array.isArray(r.data) ? r.data : []).forEach(function (e) {
+      if (!e || !SHARED_UID_RE.test(String(e.uid || ''))) return;
+      if (e.linked) { links.push(e); return; }
+      var b = base[e.uid];
+      if (!b || String(e.updated || '') > String(b.updated || '')) base[e.uid] = e;
+    });
+  });
+  links.forEach(function (l) {
+    var b = base[l.uid];
+    if (!b) return;
+    b.links = (b.links || []).concat([{ cls: l.cls, classItemId: l.classItemId }]);
+    if (!b.classItemId && (!b.cls || b.cls === l.cls)) { b.classItemId = l.classItemId; b.cls = l.cls; }
+  });
+  var out = Object.keys(base).map(function (k) { return base[k]; });
+  out.sort(function (a, b) { return String(b.updated || '') < String(a.updated || '') ? -1 : String(b.updated || '') > String(a.updated || '') ? 1 : 0; });
+  return out;
+}
+// replace one uid in this server's own index file (the caller holds the script lock)
+function regIndexPut_(dir, name, entry) {
+  var r = sharedRead_(dir, name), list = r && Array.isArray(r.data) ? r.data : [];
+  list = list.filter(function (e) { return e && e.uid !== entry.uid; });
+  list.push(entry);
+  sharedWrite_(dir, name, list);
+}
+
+function regPut_(req) {
+  var e = req.entry && typeof req.entry === 'object' ? req.entry : {}, exam = req.exam;
+  if (!exam || typeof exam !== 'object' || !exam.id) return { ok: false, error: 'exam with an id is required' };
+  var uid = String(e.uid || exam.uid || '');
+  if (!SHARED_UID_RE.test(uid)) return { ok: false, error: 'uid must be A followed by 9 characters 0-9 A-Z' };
+  var cls = sharedCls_(e.cls != null ? e.cls : exam.cls, true);
+  if (cls === null) return { ok: false, error: 'Unknown class code' };
+  var version = String(e.version != null ? e.version : (exam.version || '')), key = String(exam.id) + '|' + String(exam.version || '');
+  var kind = ['exam', 'quiz', 'homework'].indexOf(e.kind || exam.kind) >= 0 ? (e.kind || exam.kind) : 'exam';
+  var entry = {
+    uid: uid, cls: cls, kind: kind, title: String(e.title || exam.title || '').slice(0, 200), version: version,
+    hash8: sharedHash8_(key), hash16: sharedHash16_(key), pageCount: Number(e.pageCount) || null,
+    source: e.source === 'class' ? 'class' : 'examtool', classItemId: String(e.classItemId || ''), examId: String(exam.id),
+    updated: new Date().toISOString()
+  };
+  var keyBoxes = {};
+  if (req.keyBoxes && typeof req.keyBoxes === 'object') Object.keys(req.keyBoxes).forEach(function (q) { if (typeof req.keyBoxes[q] === 'string') keyBoxes[q] = req.keyBoxes[q]; });
+  var doc = JSON.parse(JSON.stringify(entry)); doc.exam = exam; doc.keyBoxes = keyBoxes;
+  var json = JSON.stringify(doc);
+  if (json.length > MAX_REG_BYTES) return { ok: false, error: 'This exam is too large for the shared registry (' + (json.length / 1048576).toFixed(1) + ' MB; the limit is ' + (MAX_REG_BYTES / 1048576) + ' MB).' };
+  var dir = sharedPath_(['registry']);
+  var file = sharedWrite_(dir, uid + '.json', json);
+  entry.fileId = file.getId();
+  regIndexPut_(dir, 'index.json', entry);
+  // other uids for the same exam id + version (the same printed pages): the app decides which one to keep
+  var dups = regIndexAll_(dir).filter(function (x) { return x.uid !== uid && x.examId === entry.examId && String(x.version || '') === version; })
+    .map(function (x) { return { uid: x.uid, cls: x.cls, source: x.source, classItemId: x.classItemId || '', updated: x.updated }; });
+  return { ok: true, uid: uid, fileId: entry.fileId, entry: entry, dups: dups };
+}
+
+function regIndex_() {
+  return { ok: true, entries: regIndexAll_(sharedPath_(['registry'])) };
+}
+
+function regGet_(req) {
+  var uid = String(req.uid || '');
+  if (!SHARED_UID_RE.test(uid)) return { ok: false, error: 'uid is required' };
+  var dir = sharedPath_(['registry']), r = sharedRead_(dir, uid + '.json');
+  if (!r || !r.data || !r.data.exam) return { ok: false, error: 'No registry entry ' + uid };
+  var doc = r.data, idx = null;
+  regIndexAll_(dir).forEach(function (x) { if (x.uid === uid) idx = x; });
+  if (idx) { if (!doc.classItemId && idx.classItemId) { doc.classItemId = idx.classItemId; doc.cls = idx.cls; } if (idx.links) doc.links = idx.links; }
+  doc.fileId = r.file.getId();
+  return { ok: true, entry: doc };
+}
+
+function rosterGet_(req) {
+  var cls = sharedCls_(req.cls, false);
+  if (!cls) return { ok: false, error: 'Unknown class code' };
+  var r = sharedRead_(sharedPath_(['rosters']), cls + '.json');
+  return { ok: true, roster: r && r.data ? r.data : null };
+}
+function rostersAll_() {
+  var dir = sharedPath_(['rosters']), out = {};
+  SHARED_CLASSES.forEach(function (c) { var r = sharedRead_(dir, c + '.json'); if (r && r.data) out[c] = r.data; });
+  return { ok: true, rosters: out };
+}
+
+function sharedNum_(v) { v = Number(v); return isFinite(v) ? v : 0; }
+function sharedObj_(v) { return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; }
+function sharedRowKey_(r) { return r.sid ? 's:' + r.sid : r.email ? 'e:' + r.email : 'n:' + String(r.name || '').trim().toLowerCase(); }
+
+function resultsPut_(req) {
+  var cls = sharedCls_(req.cls, false), uid = String(req.uid || '');
+  if (!cls) return { ok: false, error: 'Unknown class code' };
+  if (!SHARED_UID_RE.test(uid)) return { ok: false, error: 'uid is required' };
+  if (!Array.isArray(req.rows)) return { ok: false, error: 'rows must be a list' };
+  var pdfs = sharedObj_(req.pdfs), pdfLen = 0;
+  Object.keys(pdfs).forEach(function (k) { pdfLen += String(pdfs[k] || '').length; });
+  if (pdfLen > MAX_RESULTS_PDF_B64) return { ok: false, error: 'Too many PDFs in one request (' + (pdfLen / 1048576).toFixed(1) + ' MB). Send the students in smaller groups.' };
+  var dir = sharedPath_(['results', cls]), old = sharedRead_(dir, uid + '.json'), byKey = {}, order = [];
+  ((old && old.data && Array.isArray(old.data.rows)) ? old.data.rows : []).forEach(function (r) { var k = sharedRowKey_(r); if (!byKey[k]) order.push(k); byKey[k] = r; });
+  var pdfDir = null, saved = 0;
+  req.rows.slice(0, 1000).forEach(function (x) {
+    if (!x || typeof x !== 'object') return;
+    var row = {
+      sid: String(x.sid == null ? '' : x.sid).replace(/\D/g, '').slice(0, 12), name: String(x.name || '').slice(0, 120),
+      email: String(x.email || '').trim().toLowerCase().slice(0, 200), score: sharedNum_(x.score), max: sharedNum_(x.max != null ? x.max : req.max),
+      mc: sharedObj_(x.mc), sa: sharedObj_(x.sa), comment: String(x.comment || '').slice(0, 2000), pdfFileId: '',
+      status: x.status ? String(x.status).slice(0, 20) : 'approved', wrongClass: String(x.wrongClass || '').slice(0, 20)
+    };
+    if (!row.sid && !row.email && !row.name) return;
+    var k = sharedRowKey_(row), prev = byKey[k];
+    var pk = [x.sid, row.sid, row.email, row.name].filter(function (v) { return v && pdfs[v]; })[0];
+    if (pk) {
+      var b64 = String(pdfs[pk]);
+      if (!/^[A-Za-z0-9+\/=]+$/.test(b64)) return;
+      pdfDir = pdfDir || sharedSub_(dir, 'pdf');
+      var name = (uid + ' - ' + (row.sid || row.email || row.name) + ' - ' + (row.name || 'student')).replace(/[\\\/:*?"<>|\u0000-\u001f]+/g, '-').slice(0, 150) + '.pdf';
+      var olds = pdfDir.getFilesByName(name);
+      while (olds.hasNext()) sharedRetire_(olds.next(), pdfDir);
+      row.pdfFileId = pdfDir.createFile(Utilities.newBlob(Utilities.base64Decode(b64), 'application/pdf', name)).getId();
+      saved++;
+    } else if (prev && prev.pdfFileId) row.pdfFileId = prev.pdfFileId;
+    if (!prev) order.push(k);
+    byKey[k] = row;
+  });
+  var od = old && old.data ? old.data : {};
+  var doc = {
+    uid: uid, cls: cls, title: String(req.title || od.title || '').slice(0, 200), kind: String(req.kind || od.kind || 'exam'),
+    max: sharedNum_(req.max != null ? req.max : od.max), updated: new Date().toISOString(), from: 'examtool',
+    rows: order.map(function (k) { return byKey[k]; })
+  };
+  var file = sharedWrite_(dir, uid + '.json', doc);
+  return { ok: true, fileId: file.getId(), rows: doc.rows.length, pdfs: saved, updated: doc.updated };
+}
+
+function resultsGet_(req) {
+  var cls = sharedCls_(req.cls, false);
+  if (!cls) return { ok: false, error: 'Unknown class code' };
+  var dir = sharedPath_(['results', cls]);
+  if (req.uid) {
+    var uid = String(req.uid);
+    if (!SHARED_UID_RE.test(uid)) return { ok: false, error: 'Bad uid' };
+    var r = sharedRead_(dir, uid + '.json');
+    return { ok: true, results: r && r.data ? r.data : null };
+  }
+  var out = [], it = dir.getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    if ((f.isTrashed && f.isTrashed()) || !/^A[0-9A-Z]{9}\.json$/.test(f.getName())) continue;
+    try { out.push(JSON.parse(f.getBlob().getDataAsString('UTF-8'))); } catch (e) { /* skip */ }
+  }
+  return { ok: true, results: out };
 }
