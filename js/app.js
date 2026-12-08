@@ -2436,14 +2436,13 @@
       el('span', { class: 'muted' }, `${taWaiting()} written answer(s) have no grade yet`), say));
     if (GS.mode === 'question' && aiReady()) {
       const q = S.exam.sa[GS.q];
-      const note = el('input', { class: 'instr', id: 'taNoteQ', placeholder: 'Tell TA #1 what to change or look for', maxlength: 2000, 'aria-label': 'Tell TA #1 what to change or look for' });
+      const note = el('input', { class: 'instr', id: 'taNoteQ', placeholder: 'Comments (optional)', maxlength: 2000, 'aria-label': 'Comments for the rerun (optional)' });
       note.value = GS.instr['q:' + q.id] || '';
       note.oninput = () => { GS.instr['q:' + q.id] = note.value; };
       const rep = el('input', { type: 'checkbox', id: 'taReplaceMine', checked: GS.replaceMine });
       rep.onchange = () => { GS.replaceMine = rep.checked; };
       const msg = el('span', { class: 'small', id: 'taRerunMsg', role: 'status' });
       box.appendChild(el('div', { class: 'rerunbox' },
-        el('div', { class: 'row wrap' }, note),
         el('div', { class: 'row wrap' },
           el('button', { class: 'btn small', id: 'btnAiRerunQ', onclick: () => {
             if (!aiOn()) { msg.textContent = 'TA #1 is turned off (Settings > Grading).'; return; }
@@ -2454,7 +2453,8 @@
             runQueue();
             msg.textContent = `${n} answer(s) sent to TA #1` + (kept ? `; ${kept} of your own grades kept` : '') + '.';
           } }, 'Re-run TA #1 on this question (all students)'),
-          el('label', { class: 'small' }, rep, ' also replace my grades'), msg)));
+          el('label', { class: 'small' }, rep, ' also replace my grades'), msg),
+        el('div', { class: 'row wrap' }, note)));
     }
     return box;
   }
@@ -2679,18 +2679,18 @@
     const note = el('input', { class: 'note', placeholder: 'Typed comment written on the page' });
     note.value = sa.note || '';
     let nt; note.oninput = () => { sa.note = note.value; clearTimeout(nt); nt = setTimeout(save, 400); };
-    // re-run TA #1 on this answer, with a box to tell it what to change or look for
+    // re-run TA #1 on this answer; optional comments box under the button
     const ikey = 's:' + stu.id + ':' + q.id;
-    const instr = el('input', { class: 'instr', placeholder: 'Tell TA #1 what to change or look for', maxlength: 2000, 'aria-label': 'Tell TA #1 what to change or look for' });
+    const instr = el('input', { class: 'instr', placeholder: 'Comments (optional)', maxlength: 2000, 'aria-label': 'Comments for the rerun (optional)' });
     instr.value = GS.instr[ikey] || '';
     instr.oninput = () => { GS.instr[ikey] = instr.value; };
     const rmsg = el('span', { class: 'small rerunmsg', role: 'status' });
     const rerun = aiReady() ? el('div', { class: 'rerunbox' },
-      el('div', { class: 'row wrap' }, instr),
       el('div', { class: 'row wrap' }, el('button', { class: 'btn small airerun', onclick: async () => {
         if (!aiOn()) { rmsg.textContent = 'TA #1 is turned off (Settings > Grading).'; return; }
         enqueue([[stu, q]], true, instr.value); rmsg.textContent = 'Sent to TA #1.'; await runQueue(); drawBadges();
-      } }, 'Re-run TA #1 on this answer'), rmsg)) : null;
+      } }, 'Re-run TA #1 on this answer'), rmsg),
+      el('div', { class: 'row wrap' }, instr)) : null;
     if (sa.source === 'ai' && sa.aiRes) {
       const a = sa.aiRes, fb = a.feedback || a.comment || '';
       card.appendChild(el('div', { class: 'aipanel small', 'data-conf': a.confidence },
