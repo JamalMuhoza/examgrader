@@ -3242,16 +3242,20 @@
       items.length ? el('ul', { class: 'attnlist', id: 'attentionList' }, items.slice(0, 200).map(it => el('li', { class: 'attn ' + it.kind, 'data-stu': it.stu || '', 'data-sa': it.sa || '' },
         el('span', {}, el('strong', {}, it.who), ': ' + it.what), el('button', { class: 'btn small', onclick: it.open }, 'Open'))))
         : el('p', { class: 'small' }, Q.jobs.length ? 'Nothing flagged so far; TA #1 is still grading.' : 'Nothing flagged. Review anything you like, or approve.')));
-    // dashboard table: written-answer cells run from white (0 points) to dark green (full credit)
+    // dashboard table: red (lowest) through yellow to dark green (highest), like the Excel colour scale
     const saTint = (pts, max) => {
       const t = max > 0 ? Math.max(0, Math.min(1, pts / max)) : 0;
-      const c0 = [255, 255, 255], c1 = [0, 100, 52];
-      const rgb = c0.map((v, i) => Math.round(v + (c1[i] - v) * t));
+      const R = [248, 105, 107], Y = [255, 235, 132], G = [30, 123, 52];
+      const [a, b, u] = t < 0.5 ? [R, Y, t * 2] : [Y, G, (t - 0.5) * 2];
+      const rgb = a.map((v, i) => Math.round(v + (b[i] - v) * u));
       const lin = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
       const lum = 0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2]);
       const light = 1.05 / (lum + 0.05), dark = (lum + 0.05) / (0.0236 + 0.05);   // contrast of white text and of the dark text (#1d2b26)
       return { bg: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`, fg: light > dark ? '#ffffff' : '#1d2b26' };
     };
+    // Total column: lowest total in the class red, highest dark green
+    const tots = graded.map(x => +x.g.total || 0), tLo = Math.min(...tots), tHi = Math.max(...tots);
+    const totTint = v => graded.length > 1 && tHi > tLo ? saTint((+v || 0) - tLo, tHi - tLo) : null;
     const tbl = el('table', { class: 'gradebook', id: 'gradebook' },
       el('thead', {}, el('tr', {}, ['#', 'ID', 'Name', 'MC', 'Written', 'Curve', 'Extra', 'Total', 'Flags', 'Status', ...e.sa.map((q, i) => 'SA' + (i + 1)), ''].map(h => el('th', {}, h)))),
       el('tbody', {}, graded.map((x, i) => {
@@ -3262,7 +3266,7 @@
           el('td', {}, i + 1), el('td', {}, g.id), el('td', {}, g.name),
           el('td', {}, `${U.fmt(g.mcTotal)}/${U.fmt(g.mcMax)}`), el('td', {}, `${U.fmt(g.saTotal)}/${U.fmt(g.saMax)}`),
           el('td', { class: 'curvecell' }, g.curve ? (g.curve > 0 ? '+' : '') + U.fmt(g.curve) : '0'), el('td', {}, extra),
-          el('td', {}, `${U.fmt(g.total)}/${U.fmt(g.max)}`),
+          (() => { const tt = totTint(g.total); return el('td', { class: 'totcell', style: tt ? `background:${tt.bg};color:${tt.fg};font-weight:600` : '' }, `${U.fmt(g.total)}/${U.fmt(g.max)}`); })(),
           el('td', { class: 'flags ' + (g.attention ? 'badc' : 'okc'), title: g.status }, String(g.attention)),
           el('td', { class: 'status ' + (g.approved ? 'okc' : '') }, g.approval),
           e.sa.map((q, k) => {
@@ -3282,7 +3286,7 @@
             g.approved ? el('button', { class: 'btn small btnreopen', title: 'Set back to Draft (not auto-approved again)', onclick: async () => { markDraft(x.stu); x.stu.held = true; await saveStudent(x.stu); renderDash(); } }, 'Reopen')
               : el('button', { class: 'btn small primary btnapprove', onclick: () => approveStudents([x.stu]) }, 'Approve'))));
       })));
-    if (e.sa.length) box.appendChild(el('div', { class: 'row wrap small legend', id: 'saLegend' }, el('span', { class: 'muted' }, 'Written answers, points earned:'), el('span', { class: 'legendbar', 'aria-hidden': 'true' }), el('span', {}, '0 (white)'), el('span', {}, 'full credit (dark green)')));
+    if (e.sa.length) box.appendChild(el('div', { class: 'row wrap small legend', id: 'saLegend' }, el('span', { class: 'muted' }, 'Written answers, points earned:'), el('span', { class: 'legendbar', 'aria-hidden': 'true' }), el('span', {}, '0 (red)'), el('span', {}, 'full credit (dark green)')));
     box.appendChild(el('div', { class: 'card scrollx' }, tbl));
   }
 
@@ -3753,7 +3757,7 @@
       ['Print', 'Print > check the preflight result > Download exam PDF. Print at actual size on US Letter.'],
       ['Answer key', 'Four ways, all on Setup or Scan. Upload key: take one blank copy, shade the correct bubbles, and write (or type onto the PDF) the model answer and the rubric with points per element inside every written-answer box. Setup or Scan > Upload key (PDF or photos, any page order). The app reads the multiple-choice key from the bubbles and keeps each box as that question\'s key and rubric. Confirm any key answers it could not read. Load key: copy the key of another exam saved on this device (differences are shown before it is applied). Key in the scans: bubble the student ID 0000000 (all zeros) on the filled key, scan it with the student papers; the app finds it, removes it from the student list, reads it and shows the key for confirmation. Auto key: the app proposes the key from the students\' scanned work (multiple choice by agreement between papers, written answers by TA #1) and shows the agreement or TA #1 confidence for each question. Key in the scans and Auto key grade nothing until you confirm the key. Grading guide: next to Upload key, Upload grading guide (.md or .txt) or Make grading guide (TA #1 writes it from the questions, keys, rubrics and class context; you edit it and save). The guide goes to TA #1 with every written answer, so answers outside the key are still accepted. A new key regrades multiple choice at once.'],
       ['Scan students', 'Scan > Upload student scans (scanner PDFs or photos; one file per student or the whole class) or use the camera. Bubbles are read and graded at once. TA #1 never starts by itself: press Grade written answers with TA #1 (Grade or Results) when you are ready, or grade the answers yourself. Each answer gets points and one stamp (a check, or a cross with what was wrong). The progress bar under the menu shows the queue; Pause stops it.'],
-      ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by TA #1 or by you; written-answer cells run from white (0 points) to dark green (full credit). "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or unreadable TA #1 grades. Open any student or question to change points, comments or marks (Check, Cross, Pen, Eraser, Undo sit under each answer); your changes mark the item as teacher-graded. Use "Re-run TA #1 on this question" with a note about what to change or look for. Curve / extra points on Results are counted in totals, PDFs and gradebooks. Grade has two views: all students (scroll) or one paper at a time (Previous, Next, arrow keys).'],
+      ['Review (optional)', 'Results shows every student with score, multiple-choice and written subtotals, flags, status and whether each written answer was graded by TA #1 or by you; written-answer cells run from red (0 points) through yellow to dark green (full credit), and the Total column from the lowest total (red) to the highest (dark green). "Needs attention" lists unclear bubbles, ID or page problems, and low-confidence or unreadable TA #1 grades. Open any student or question to change points, comments or marks (Check, Cross, Pen, Eraser, Undo sit under each answer); your changes mark the item as teacher-graded. Use "Re-run TA #1 on this question" with a note about what to change or look for. Curve / extra points on Results are counted in totals, PDFs and gradebooks. Grade has two views: all students (scroll) or one paper at a time (Previous, Next, arrow keys).'],
       ['Approve', 'Results > Approve all (or Approve per student). Approving generates each student\'s marked PDF, the combined class PDF and the Excel and CSV gradebooks, and saves them to Google Drive / Sheets when the server is set up; otherwise use Download all (ZIP). Editing an approved student sets it back to Draft; approve again to regenerate. Settings > Approval can auto-approve students with no flags.'],
       ['Saving', 'Exams save to this device and to your Google Drive automatically (folder Exam Tool > Exams, one file per exam), a few seconds after each change. The Save button in the top bar (or Ctrl+S) saves at once and the text next to it shows the time of the last save on this device and in Drive. Scan images stay on the device that scanned them; Drive holds the exam, scores, marks, comments and approval. An exam that is only in Drive shows "In Drive" on Exams: click Open to copy it to this device.'],
       ['Grades and gradebook', 'Each exam on Exams has Gradebook (Excel) and Gradebook (CSV) for the students graded so far (drafts included), named like "Exam 4 - Biochemistry I - Fall 2026", and Open in Google Sheets once saved. Columns: Name, Email, Exam grade (%), Total points, Curve / extra, MC subtotal, then every item. Students are in roster order. Student PDFs are named "Name - Exam 4 - Biochemistry I - Fall 2026 (87.5%)". Download full gradebook (Excel) gives one workbook: sheet "All exams" with every student by Student ID and a percent and points column per exam plus the average, then one sheet per exam. Percent columns use Excel\'s green-yellow-red color scale. Save to Google Drive on Results also updates the Gradebook sheet in Drive, including its "All exams" tab.'],
