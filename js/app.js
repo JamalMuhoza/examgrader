@@ -3160,7 +3160,7 @@
     const parts = [];
     for (const x of fam) parts.push({ exam: x, graded: x.id === S.exam.id ? sortGraded(S.exam, S.students.map(stu => ({ stu, g: gradeOf(stu) }))) : await gradedOf(x) });
     const all = parts.flatMap(p => p.graded.map(r => ({ ...r, exam: p.exam })));
-    const mean = a => a.length ? U.fmt(Math.round(a.reduce((t, r) => t + (+r.g.pct || 0), 0) / a.length * 10) / 10) + '%' : 'none yet';
+    const mean = a => a.length ? U.fmt(Math.round(a.reduce((t, r) => t + (+r.g.total || 0), 0) / a.length * 10) / 10) + '/' + U.fmt(a[0].g.max) : 'none yet';
     const rows = parts.map(p => el('div', { class: 'verrow', 'data-version': p.exam.version || 'A' }, el('strong', {}, 'Version ' + (p.exam.version || 'A')), ` ${p.graded.length} student(s), mean ${mean(p.graded)}`,
       p.exam.id === S.exam.id ? el('span', { class: 'muted small' }, ' (open)') : el('button', { class: 'btn small', onclick: async () => { await selectExam(p.exam.id); go('results'); } }, 'Open')));
     const book = () => {
