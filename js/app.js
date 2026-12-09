@@ -200,7 +200,7 @@
     const st = S.settings;
     return {
       id: uid('ex_'), uid: Sync.newUid(), cls: '', created: Date.now(), updated: Date.now(),
-      school: st.school, course: st.course, teacher: st.teacher, title: 'New Exam', date: '', version: 'A', kind: 'exam', style: 2, mcColumns: 2, rules: '',
+      school: st.school, course: st.course, teacher: st.teacher, title: 'New Exam', date: '', version: 'A', kind: 'exam', style: 2, mcColumns: 1, rules: '',
       idDigits: st.idDigits || 7, instructions: '', mc: [], sa: [], roster: [], comments: [...(st.comments || [])], uniText: true
     };
   }
@@ -513,7 +513,7 @@
       field('Page style', (() => {
         const locked = !!e.printedSig;
         const sel = el('select', { id: 'f_style', disabled: locked }, el('option', { value: '2', selected: (e.style || 1) === 2 }, 'Standard (minimal cover, two columns, black rule)'), el('option', { value: '1', selected: (e.style || 1) !== 2 }, 'Classic (the look printed before)'));
-        sel.onchange = () => { e.style = +sel.value; if (e.style === 2 && !e.mcColumns) e.mcColumns = 2; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => { rb.click(); go(S.view); }, 500); };
+        sel.onchange = () => { e.style = +sel.value; if (e.style === 2 && !e.mcColumns) e.mcColumns = 1; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => { rb.click(); go(S.view); }, 500); };
         return sel;
       })(), e.printedSig ? 'This exam was already printed, so its layout is locked: scans of it keep reading. Make a new exam or a copy for the new style.' : 'Standard: short front page, name and date lines, no name on inner pages.'),
       (e.style || 1) === 2 ? field('Multiple choice columns', (() => {
