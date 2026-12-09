@@ -540,15 +540,30 @@ const Layout = (() => {
     }
     let col = 0, colTop = y;
     if (!compact || exam._mcFlow) {
-    const spots = placed.map(m => {
-      if (y + m.h > CONTENT.bottom) {
-        if (TC && col === 0 && colTop + m.h <= CONTENT.bottom) { col = 1; y = colTop; }
-        else { newPage('mc'); col = 0; colTop = y; }
-      }
-      const sp = { m, page, col, top: y, colTop };
-      y += m.h;
-      return sp;
-    });
+    // Dec 9 2026: questions keep their order and fill each page; when that leaves a last page with only a question or two,
+    // the space between questions is tightened a little (up to 1.6 mm) if that removes the page
+    const flow = (d, dry) => {
+      let yy = y, pg = page, c = 0, ct = y;
+      const out = placed.map(m => {
+        const mh = m.h - d;
+        if (yy + mh > CONTENT.bottom) {
+          if (TC && c === 0 && ct + mh <= CONTENT.bottom) { c = 1; yy = ct; }
+          else { pg++; if (!dry) L.pages.push({ no: pg, kind: 'mc' }); c = 0; yy = CONTENT.top; ct = yy; }
+        }
+        const sp = { m, page: pg, col: c, top: yy, colTop: ct };
+        yy += mh;
+        return sp;
+      });
+      return { out, pg, yy, c, ct };
+    };
+    let tight = 0;
+    if (!TC && placed.length) {
+      const base = flow(0, true), lastFill = (base.yy - CONTENT.top) / (CONTENT.bottom - CONTENT.top);
+      if (base.pg > page && lastFill < 0.35) for (const d of [0.4, 0.8, 1.2, 1.6]) if (flow(d, true).pg < base.pg) { tight = d; break; }
+    }
+    L.mcTight = tight;
+    const fl = flow(tight, false), spots = fl.out;
+    page = fl.pg; y = fl.yy; col = fl.c; colTop = fl.ct;
     let mcEnd = y;
     if (TC && spots.length) {
       // last page: balance the two columns (order kept: the first k questions left) so the written answers can follow below
