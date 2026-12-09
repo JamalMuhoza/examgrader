@@ -472,7 +472,10 @@ const Layout = (() => {
       // Dec 2026: choices that are only pictures go in a grid (2 or 3 per row, like A B / C D), each bubble beside its picture
       let grid = null;
       if (!look && !flat && nCh >= 2 && chs.length === nCh && chs.every(c => c.cimg && !c.lines.length)) {
-        const per = nCh <= 3 ? nCh : Math.ceil(nCh / 2), G = chX - bubX, cellW = (stemX + stemW - bubX) / per;
+        // as many per row as keep every picture at 85% of its size or more (wide pictures such as peptides: 2 per row, or 1)
+        const G = chX - bubX, avail = stemX + stemW - bubX, full = q.choiceImgs.slice(0, nCh).map(im => fitBox(im, avail - G - 4, 40 * PK));
+        const cands = [...new Set([nCh <= 3 ? nCh : Math.ceil(nCh / 2), 2, 1])].filter(n => n <= nCh);
+        const per = cands.find(n => full.every(f => fitBox({ wpt: f.w / PT, hpt: f.h / PT }, avail / n - G - 4, 40 * PK).w >= 0.85 * f.w)) || 1, cellW = avail / per;
         const imgs = q.choiceImgs.slice(0, nCh).map(im => fitBox(im, cellW - G - 4, 40 * PK));
         grid = { per, cellW, G, imgs, nRows: Math.ceil(nCh / per), rowH: Math.max(...imgs.map(f => f.h)) + 3 };
       }
