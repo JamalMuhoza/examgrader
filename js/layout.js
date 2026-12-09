@@ -353,7 +353,7 @@ const Layout = (() => {
       cover.name = { x: CONTENT.left, y: 74, w: 112, h: 14 };
       cover.score = { x: 146, y: 74, w: 50, h: 30 };
       let idTop = 110;
-      if (S2) { cover.name = { x: CONTENT.left, y: 80, w: 112, h: 12 }; cover.score = { x: 146, y: 76, w: 50, h: 22 }; idTop = 114; }
+      if (S2) { cover.name = { x: CONTENT.left, y: 140, w: 112, h: 12 }; cover.score = { x: 146, y: 136, w: 50, h: 36 }; idTop = 186; }   // Dec 9 2026: block centred on the page
       const colW = 7.2;
       const idX0 = CONTENT.left + 4;
       cover.idBox = { x: CONTENT.left, y: idTop, w: nd * colW + 8, h: 0 };
@@ -469,7 +469,14 @@ const Layout = (() => {
           rows.push(Math.max(RH6, ci && !ls.length ? ci.h + 2.6 : Math.max(1, ls.length) * CH_LH + 1.6 * Math.max(MS, .8) + (ci ? ci.h + 1.2 : 0)));
         }
       }
-      const h = stemH + (flat ? flat.nRows * RH6 : rows.reduce((a, b) => a + b, 0)) + (MS < 0.8 ? 2.0 : 3.2 * Math.max(MS, .8));
+      // Dec 2026: choices that are only pictures go in a grid (2 or 3 per row, like A B / C D), each bubble beside its picture
+      let grid = null;
+      if (!look && !flat && nCh >= 2 && chs.length === nCh && chs.every(c => c.cimg && !c.lines.length)) {
+        const per = nCh <= 3 ? nCh : Math.ceil(nCh / 2), G = chX - bubX, cellW = (stemX + stemW - bubX) / per;
+        const imgs = q.choiceImgs.slice(0, nCh).map(im => fitBox(im, cellW - G - 4, 40 * PK));
+        grid = { per, cellW, G, imgs, nRows: Math.ceil(nCh / per), rowH: Math.max(...imgs.map(f => f.h)) + 3 };
+      }
+      const h = stemH + (flat ? flat.nRows * RH6 : grid ? grid.nRows * grid.rowH : rows.reduce((a, b) => a + b, 0)) + (MS < 0.8 ? 2.0 : 3.2 * Math.max(MS, .8));
       if (h > CONTENT.bottom - CONTENT.top) L.issues.push(`MC ${qi + 1} is taller than a full page; shorten its text.`);
       placed.push({ h, make: (top, page, col) => {
         const ox = col * COLDX, sx = stemX + ox;
@@ -486,7 +493,15 @@ const Layout = (() => {
             item.choices.push({ label: LETTERS[i], x: bx, y: rt + 3.2, text: { x: bx + (chX - bubX), y: rt + 3.2 + 1.25, lines: flat.lines[i] }, rowTop: rt, rowH: RH6 });
           }
         }
-        for (let i = 0; i < nCh && !flat; i++) {
+        if (grid) {
+          item.flat = true;
+          for (let i = 0; i < nCh; i++) {
+            const rt = top + stemH + Math.floor(i / grid.per) * grid.rowH, bx = bubX + ox + (i % grid.per) * grid.cellW, f = grid.imgs[i];
+            item.choices.push({ label: LETTERS[i], x: bx, y: rt + 1 + f.h / 2, text: { x: bx + grid.G, y: rt + 4.45, lines: [] }, rowTop: rt, rowH: grid.rowH,
+              cimg: { x: bx + grid.G, y: rt + 1, w: f.w, h: f.h } });
+          }
+        }
+        for (let i = 0; i < nCh && !flat && !grid; i++) {
           const c = chs[i];
           const ch = { label: LETTERS[i], x: bubX + ox, y: cy + c.by, text: { x: chX + ox, y: cy + 3.2 + 1.25, lines: c.lines }, rowTop: cy, rowH: rows[i] };
           if (c.img) ch.img = { x: chX + ox, y: cy + c.img.dy, w: c.img.w, h: c.img.h };
@@ -1019,18 +1034,18 @@ const Layout = (() => {
   function drawCover2(doc, L, exam, key) {
     const C = L.cover;
     doc.setTextColor(15); doc.setFont('helvetica', 'bold'); doc.setFontSize(15);
-    doc.text(U.pdfText(exam.school || ''), PAGE.w / 2, 31, { align: 'center', maxWidth: 170 });
+    doc.text(U.pdfText(exam.school || ''), PAGE.w / 2, 76, { align: 'center', maxWidth: 170 });
     doc.setTextColor(30); doc.setFont('helvetica', 'normal'); doc.setFontSize(11.5);
-    doc.text(U.pdfText([exam.course, exam.teacher].filter(Boolean).join('   |   ')), PAGE.w / 2, 38.5, { align: 'center', maxWidth: 170 });
+    doc.text(U.pdfText([exam.course, exam.teacher].filter(Boolean).join('   |   ')), PAGE.w / 2, 84, { align: 'center', maxWidth: 170 });
     doc.setFont('helvetica', 'bold'); doc.setTextColor(0);
     const title = U.pdfText(exam.title || 'Exam') + (key ? '  (ANSWER KEY)' : '');
     let tsz = 19, tl;
     for (; tsz >= 12; tsz -= 1) { doc.setFontSize(tsz); tl = doc.splitTextToSize(title, 175); if (tl.length === 1 || (tl.length === 2 && tsz <= 16)) break; }
     doc.setFontSize(tsz); tl = tl.slice(0, 2);
     const tlh = tsz * PTMM * 1.15;
-    tl.forEach((ln, i) => doc.text(ln, PAGE.w / 2, (tl.length === 1 ? 50 : 46.2) + i * tlh, { align: 'center' }));
-    if (exam.version) { doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(40); doc.text('Version ' + U.pdfText(exam.version), PAGE.w / 2, 58, { align: 'center' }); }
-    doc.setDrawColor(0); doc.setLineWidth(0.5); doc.line(CONTENT.left, 63, CONTENT.right, 63);
+    tl.forEach((ln, i) => doc.text(ln, PAGE.w / 2, (tl.length === 1 ? 99 : 95.2) + i * tlh, { align: 'center' }));
+    if (exam.version) { doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(40); doc.text('Version ' + U.pdfText(exam.version), PAGE.w / 2, 108, { align: 'center' }); }
+    doc.setDrawColor(0); doc.setLineWidth(0.5); doc.line(CONTENT.left, 116, CONTENT.right, 116);
     // name and date lines
     const n = C.name;
     doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
@@ -1038,11 +1053,11 @@ const Layout = (() => {
     doc.setDrawColor(0); doc.setLineWidth(0.35); doc.line(n.x + 14, n.y + n.h - 0.6, n.x + n.w, n.y + n.h - 0.6);
     const dy = n.y + n.h + 13;
     doc.text('Date', n.x, dy);
-    doc.line(n.x + 14, dy + 0.8, n.x + 70, dy + 0.8);
+    doc.line(n.x + 14, dy + 0.8, n.x + n.w, dy + 0.8);   // Date line as long as the Name line
     // score box
     const sb = C.score, total = (exam.mc || []).reduce((a, q) => a + (+q.points || 0), 0) + (exam.sa || []).reduce((a, q) => a + (+q.max || 0), 0);
     doc.setFontSize(11); doc.text('Score', sb.x, sb.y - 1.8);
-    doc.setLineWidth(0.35); doc.rect(sb.x, sb.y, sb.w, sb.h, 'S');
+    doc.setLineWidth(0.35); doc.roundedRect(sb.x, sb.y, sb.w, sb.h, 3, 3, 'S');
     doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(60);
     doc.text('/ ' + U.fmt(total), sb.x + sb.w - 2, sb.y + sb.h - 2, { align: 'right' });
     // style 2: student ID written in one box
@@ -1062,8 +1077,7 @@ const Layout = (() => {
         col.bubbles.forEach(b => bubble(doc, b.x, b.y, C.id.r, b.d, false));
       });
     }
-    doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(40);
-    doc.text(C.id.cols.length ? 'Write your ID and fill one bubble per digit. Fill one bubble per answer.' : 'Fill one bubble per answer. Write answers inside the boxes.', CONTENT.left, 252);
+    if (C.id.cols.length) { doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(40); doc.text('Write your ID and fill one bubble per digit.', CONTENT.left, 252); }
   }
 
   // homework / quiz page 1: title, date, version; name and score; flat student ID grid
