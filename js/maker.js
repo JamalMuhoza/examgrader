@@ -31,6 +31,8 @@ const Maker = (() => {
   const NS_A = 'http://schemas.openxmlformats.org/drawingml/2006/main', NS_R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
   const NS_WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing', NS_V = 'urn:schemas-microsoft-com:vml';
   const IMG_TOKEN = /\u0001IMG(\d+)\u0001/g, TBL_TOKEN = /^\u0001TBL(\d+)\u0001$/;
+  // a reference sheet heading (equations, formulas, constants, solubility rules, periodic table) after the questions
+  const RE_REFHEAD = /^(?:equations?|formulas?|formula sheet|equation sheet|reference(?: sheet| page)?|constants|useful (?:equations|formulas|information|constants)|solubility rules|solubilities rules|periodic table|data sheet)\b/i;
   const SUPM = { '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹', '+': '⁺', '-': '⁻', '−': '⁻', '=': '⁼', '(': '⁽', ')': '⁾', 'n': 'ⁿ' };
   const SUBM = { '0': '₀', '1': '₁', '2': '₂', '3': '₃', '4': '₄', '5': '₅', '6': '₆', '7': '₇', '8': '₈', '9': '₉', '+': '₊', '-': '₋', '−': '₋', '=': '₌', '(': '₍', ')': '₎' };
   // superscript / subscript runs become ^{..} / _{..} (the app prints them raised / lowered)
@@ -386,7 +388,7 @@ const Maker = (() => {
     const IMGS = (media && media.images) || [], TBLS = (media && media.tables) || [];
     let heading = '';
     const lines = String(text || '').replace(/\r/g, '').split('\n');
-    let mode = 'mc', cur = null, lastField = null, started = false, keyMode = false, defMC = null, defSA = null;
+    let mode = 'mc', cur = null, lastField = null, started = false, keyMode = false, defMC = null, defSA = null, refMode = null;
     const keyMap = new Map(), saKeys = new Map();
     let compactKey = '';
     const finishQ = () => { cur = null; lastField = null; };
@@ -423,6 +425,23 @@ const Maker = (() => {
       // a table: a written page (the teacher's table, drawn as a picture, answered on the paper)
       if ((m = raw.trim().match(TBL_TOKEN))) {
         const rows = TBLS[+m[1]];
+        // a table of lettered choices right under a multiple-choice stem ("a." in one cell, the choice in the next)
+        if (rows && cur && cur.type === 'mc' && !cur.choices.length) {
+          const LBL = /^\(?([A-Ea-e])\s*[.)]?$/;
+          const ch = [];
+          let ok = rows.length >= 2;
+          for (const r of rows) {
+            const cells = r.map(c => String(c || '').trim()).filter(Boolean);
+            if (!cells.length) continue;
+            const li = cells.findIndex(c => LBL.test(c));
+            if (li < 0 || li === cells.length - 1) { ok = false; break; }
+            ch.push((cells[li].match(LBL)[1].toUpperCase()) + ') ' + cells.slice(li + 1).join(' '));
+          }
+          // a list of terms to define or fill in ("Glycoprotein:") is a written question, not choices
+          if (ok && ch.filter(x => /:\s*$/.test(x)).length * 2 >= ch.length) ok = false;
+          if (ok && /^\s*(define|explain|describe|draw|complete|list|name|give|fill|label|identify|match)\b/i.test(cur.stem || '')) ok = false;
+          if (ok && ch.length >= 2) { ch.forEach(x => addChoice(x, false)); continue; }
+        }
         finishQ();
         if (rows && typeof document !== 'undefined') {
           const nC = Math.max(...rows.map(r => r.length));
@@ -436,6 +455,7 @@ const Maker = (() => {
       raw = raw.replace(IMG_TOKEN, (x, n) => { if (IMGS[+n]) pics.push(IMGS[+n]); return ' '; });
       const t = clean(raw);
       if (pics.length && !t) {
+        if (refMode) { refMode.pics += pics.length; continue; }
         if (!cur) { res.skipped.push({ raw: '(picture)', why: 'picture outside the questions' }); continue; }
         if (cur.type === 'mc' && lastField === 'choice' && !String(cur.choices[cur.lastIdx]).replace('[picture]', '').trim()) {
           const k = cur.lastIdx; cur.choiceImgs = cur.choiceImgs || []; cur.choiceImgs[k] = (cur.choiceImgs[k] ? cur.choiceImgs[k] : pics[0]); cur.choices[k] = '';
@@ -444,6 +464,14 @@ const Maker = (() => {
         continue;
       }
       if (!t) continue;
+      // a reference sheet after the questions (equations, constants, solubility rules): never part of the last question
+      if (!refMode && started && t.length < 80 && !/\?\s*$/.test(t) && RE_REFHEAD.test(t)) {
+        finishQ(); refMode = { raw: t, why: 'reference sheet after the questions (equations, constants, rules): left out of the questions', pics: 0 }; res.skipped.push(refMode); continue;
+      }
+      if (refMode) {
+        if (RE.keyHead.test(t)) refMode = null;
+        else { if (refMode.raw.length < 400) refMode.raw += ' | ' + t; continue; }
+      }
       // a "Section B: ..." heading (not a question-type heading): ends the question; caption for a table that follows
       if (/^(?:section|part)\s+(?:[A-Z]|\d{1,2}|[IVX]{1,4})\b/i.test(t) && !RE.section.test(t) && t.length < 160 && started) {
         finishQ(); heading = t; res.skipped.push({ raw: t, why: 'section heading' }); continue;
@@ -529,6 +557,29 @@ const Maker = (() => {
       for (let k = 0; k < q.choices.length; k++) if (q.choices[k] === undefined) { holes.push(LET[k]); q.choices[k] = ''; q.bold[k] = false; }
       if (holes.length) W_(`Question ${q.num}: choice ${holes.join(', ')} was not found (a later choice letter was). It is left empty; check the question.`, q.stem);
       delete q.lastIdx;
+    });
+    // choices drawn as pictures: "A) [pic] B) [pic]" lines leave only the letters as text
+    const LBL_ONLY = /^(?:\s*\(?[A-Ea-e][.)]\s*)+$/;
+    res.mc.forEach(q => {
+      if (!q.choices.length || (q.choiceImgs || []).some(Boolean)) return;
+      if (!q.choices.every(c => !String(c).trim() || LBL_ONLY.test(String(c)))) return;
+      let n = q.choices.length;
+      q.choices.forEach(c => (String(c).match(/[A-Ea-e](?=[.)])/g) || []).forEach(L => { n = Math.max(n, LET.indexOf(L.toUpperCase()) + 1); }));
+      const im = q.imgs || [];
+      if (n < 2) return;
+      q.choices = Array(n).fill(''); q.bold = Array(n).fill(false);
+      if (im.length >= n) { q.choiceImgs = im.slice(im.length - n); q.imgs = im.slice(0, im.length - n); if (!q.imgs.length) delete q.imgs;
+        W_(`Question ${q.num}: the ${n} pictures were used as choices ${LET.slice(0, n).split('').join(', ')} in order. Check that each picture is under the right letter.`, q.stem, 'info'); }
+      else W_(`Question ${q.num}: the choices are pictures; ${n} choices (${LET.slice(0, n).split('').join(', ')}) were kept with the picture(s) in the question. Check the picture shows the letters.`, q.stem, 'info');
+    });
+    // a "which of these" question whose choices are only pictures (no lettered lines at all)
+    res.mc.forEach(q => {
+      if (q.choices.length || !(q.imgs || []).length || !/\bwhich\b/i.test(q.stem || '')) return;
+      const im = q.imgs;
+      if (im.length >= 2 && im.length <= 5) { q.choices = Array(im.length).fill(''); q.bold = Array(im.length).fill(false); q.choiceImgs = im.slice(); delete q.imgs;
+        W_(`Question ${q.num}: its ${im.length} pictures were used as choices ${LET.slice(0, im.length).split('').join(', ')} in order. Check them.`, q.stem, 'info'); }
+      else { q.choices = Array(4).fill(''); q.bold = Array(4).fill(false);
+        W_(`Question ${q.num}: the answer choices are drawn inside its picture, so 4 choices (A to D) were set. Change the number of choices if the picture shows a different number.`, q.stem); }
     });
     // questions with no choices in the multiple-choice part become written questions (never dropped)
     res.mc = res.mc.filter(q => {

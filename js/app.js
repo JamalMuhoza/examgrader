@@ -1058,7 +1058,7 @@
         el('div', { class: 'qnum' }, 'SA' + (i + 1)),
         el('div', { class: 'qbody' },
           q.img ? el('img', { class: 'impcrop', src: q.img.src, alt: 'Question as in your document' }) : null,
-          el('div', { class: 'impstem' }, q.prompt || el('em', { class: 'muted' }, '(no prompt)')),
+          el('div', { class: 'impstem' }, q.prompt ? richText(q.prompt) : el('em', { class: 'muted' }, '(no prompt)')),
           el('div', { class: 'small muted' }, [`${q.points ? U.fmt(q.points) : '5 (default)'} points`, `box ${q.lines || '6 (default)'} lines`].join(' | ')),
           q.key ? el('div', { class: 'small' }, el('strong', {}, 'Key: '), q.key) : null,
           q.rubric ? el('div', { class: 'small' }, el('strong', {}, 'Rubric: '), q.rubric) : null)));

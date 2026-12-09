@@ -193,6 +193,8 @@ const PdfSrc = (() => {
 
   // ---------------- structure ----------------
   const RE_HEAD = /^(?:section|part)\s+(?:[A-Z]|\d{1,2}|[IVX]{1,4})\b/i;
+  // a reference sheet after the questions (equations, constants, rules): its own page item, never part of the last question
+  const RE_REF = /^(?:equations?|formulas?|formula sheet|equation sheet|reference(?: sheet| page)?|constants|useful (?:equations|formulas|information|constants)|solubility rules|solubilities rules|periodic table|data sheet)\b/i;
   // question numbers: 1.  1)  (1)  Q1.  Q1)  Question 1:  (the number must be followed by a space)
   const RE_QNUM = /^\s*(?:Q(?:uestion)?\s*#?\s*)?\(?(\d{1,3})\s*[.):](?=\s|$)/i;
   const RE_QNUM_PIECE = /^\s*(?:Q(?:uestion)?\s*#?\s*)?\(?\d{1,3}\s*[.):]/i;
@@ -268,6 +270,11 @@ const PdfSrc = (() => {
       const n = qStart(ln);
       // choices (label A) right below this line, within a few lines
       const nextLbl = () => { for (let k = ai + 1; k < all.length && k < ai + 7; k++) { if (!all[k].text || all[k].furniture) continue; if (/^\(?[Aa]\s*[.)]\s/.test(all[k].text)) return true; if (qStart(all[k]) !== null) return false; } return /\s\(?[Aa]\s*[.)]\s.*\s\(?[Bb]\s*[.)]\s/.test(t); };
+      if (n === null && questions.length && !/\?\s*$/.test(t) && t.length < 160 && RE_REF.test(t)) {
+        q = null; section = 'other'; ln.role = 'heading';
+        cur = { heading: ln, lines: [ln], title: t, pages: new Set([ln.page]), ref: true }; sections.push(cur); ln.owner = cur;
+        return;
+      }
       if (n === null && RE_HEAD.test(t) && t.length < 160) {
         q = null;
         const mc = /multiple[\s-]*choice/i.test(t);
@@ -299,7 +306,7 @@ const PdfSrc = (() => {
     });
     // a heading with nothing under it (for example "Section 2" between questions) is not a page of its own
     const keep = sections.filter(sec => {
-      if (sec.lines.length > 1) { sec.heading.role = 'written'; return true; }
+      if (sec.lines.length > 1 || sec.ref) { sec.heading.role = 'written'; return true; }
       sec.heading.role = 'unused'; delete sec.heading.owner; return false;
     });
     return { questions, sections: keep };
@@ -735,6 +742,7 @@ const PdfSrc = (() => {
         const part = cutOut(cv, { x0: inner.x0, y0: top, x1: inner.x1, y1: bottom }, [], otherBoxes, {});
         if (!part) return;
         const grid = tableShape(ls.filter(l => l !== sec.heading));
+        if (sec.ref) { pageItems.push({ kind: 'reference', suggest: 'reference', page: p.no, img: finishCrop([part]), caption: sec.title + (sec.pages.size > 1 ? ` (page ${p.no})` : ''), points: 10, why: 'reference sheet after the questions (equations, constants, rules): printed as a reference page, not graded. Choose "Not used" to leave it out.' }); return; }
         pageItems.push({ kind: 'ignored', suggest: 'written', page: p.no, img: finishCrop([part]), caption: sec.title + (sec.pages.size > 1 ? ` (page ${p.no})` : ''), rows: grid.rows, cols: grid.cols,
           points: grid.rows && grid.cols > 1 ? grid.rows * (grid.cols - 1) : 10, why: (grid.cols >= 3 ? 'a table' : 'a section without numbered questions') + ': not used by default. Choose "Written page" to print it with answer space, or "Reference page" to print it ungraded.' });
       });
