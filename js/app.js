@@ -508,6 +508,7 @@
       field('Type', kindSelect(Layout.kindOf(e), 'f_kind', k => { e.kind = k; saveSoon(); const rb = $('#btnMakeRefresh'); if (rb) setTimeout(() => rb.click(), 450); }), 'Exam: full cover page. Quiz or Homework: title, name, score and student ID in a strip at the top of page 1'),
       field('Exam title', inp(e, 'title', { id: 'f_title' }, () => buildNavSoon())),
       field('Date', inp(e, 'date', { id: 'f_date', type: 'date' }), (e.style || 1) === 2 ? 'The standard style prints the date blank so students write today\'s date. This field only sets the term in file names.' : ''),
+      field('Term', inp(e, 'term', { id: 'f_term', placeholder: 'Fall 2026' }), 'Printed under the title on the cover'),
       field('Version', inp(e, 'version', { id: 'f_version', maxlength: 4 })),
       field('Student ID digits', inp(e, 'idDigits', { id: 'f_digits', type: 'number', min: (e.style || 1) === 2 ? 0 : 1, max: 12 }), (e.style || 1) === 2 ? 'Each digit is a column of bubbles 0-9. 0 = no ID grid (the name identifies the student).' : 'Each digit is a column of bubbles 0-9'),
       field('Page style', (() => {

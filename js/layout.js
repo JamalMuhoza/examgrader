@@ -353,7 +353,7 @@ const Layout = (() => {
       cover.name = { x: CONTENT.left, y: 74, w: 112, h: 14 };
       cover.score = { x: 146, y: 74, w: 50, h: 30 };
       let idTop = 110;
-      if (S2) { cover.name = { x: CONTENT.left, y: 140, w: 112, h: 12 }; cover.score = { x: 146, y: 136, w: 50, h: 36 }; idTop = 186; }   // Dec 9 2026: block centred on the page
+      if (S2) { cover.name = { x: CONTENT.left, y: 140, w: CONTENT.right - CONTENT.left, h: 12 }; cover.score = { x: 146, y: 32, w: 50, h: 30 }; idTop = 186; }   // Dec 9 2026: no score box printed; the graded total is written top right   // Dec 9 2026: block centred on the page
       const colW = 7.2;
       const idX0 = CONTENT.left + 4;
       cover.idBox = { x: CONTENT.left, y: idTop, w: nd * colW + 8, h: 0 };
@@ -1059,7 +1059,7 @@ const Layout = (() => {
     doc.setFontSize(tsz); tl = tl.slice(0, 2);
     const tlh = tsz * PTMM * 1.15;
     tl.forEach((ln, i) => doc.text(ln, PAGE.w / 2, (tl.length === 1 ? 99 : 95.2) + i * tlh, { align: 'center' }));
-    if (exam.version) { doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(40); doc.text('Version ' + U.pdfText(exam.version), PAGE.w / 2, 108, { align: 'center' }); }
+    if (exam.term) { doc.setFont('helvetica', 'normal'); doc.setFontSize(11); doc.setTextColor(40); doc.text(U.pdfText(exam.term), PAGE.w / 2, 108, { align: 'center' }); }   // Dec 9 2026: term, not version
     doc.setDrawColor(0); doc.setLineWidth(0.5); doc.line(CONTENT.left, 116, CONTENT.right, 116);
     // name and date lines
     const n = C.name;
@@ -1070,11 +1070,6 @@ const Layout = (() => {
     doc.text('Date', n.x, dy);
     doc.line(n.x + 14, dy + 0.8, n.x + n.w, dy + 0.8);   // Date line as long as the Name line
     // score box
-    const sb = C.score, total = (exam.mc || []).reduce((a, q) => a + (+q.points || 0), 0) + (exam.sa || []).reduce((a, q) => a + (+q.max || 0), 0);
-    doc.setFontSize(11); doc.text('Score', sb.x, sb.y - 1.8);
-    doc.setLineWidth(0.35); doc.roundedRect(sb.x, sb.y, sb.w, sb.h, 3, 3, 'S');
-    doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.setTextColor(60);
-    doc.text('/ ' + U.fmt(total), sb.x + sb.w - 2, sb.y + sb.h - 2, { align: 'right' });
     // style 2: student ID written in one box
     if (C.idWrite) {
       doc.setTextColor(20); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
