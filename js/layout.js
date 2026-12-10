@@ -890,7 +890,7 @@ const Layout = (() => {
         const src = x.kind === 'ref' ? (exam.refPages || []).find(r => r.id === x.id) : (exam.frontPages || []).find(r => r.id === x.id);
         if (src) pic(src.img, x.img, x.id);
         doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(110);
-        doc.text(x.kind === 'ref' ? 'Reference page: not graded' : 'From the original exam: not graded', CONTENT.right, PAGE.h - 13.2, { align: 'right' });   // starts about 3 mm right of the bottom code strip
+        if (x.kind !== 'ref') doc.text('From the original exam: not graded', CONTENT.right, PAGE.h - 13.2, { align: 'right' });   // starts about 3 mm right of the bottom code strip
       });
       L.sa.filter(s => s.page === p).forEach((s, i) => {
         const q = (exam.sa || []).find(z => z.id === s.qid) || {};
