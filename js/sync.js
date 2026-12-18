@@ -1,7 +1,7 @@
 /* Exam Tool - saving exams to the instructor's Google Drive (Exam Tool/Exams on the server's Drive), save status, and merging a Drive copy.
  * Local saving (IndexedDB) always happens first. The Drive copy is pushed in the background about 8 s after the last change, at once on
  * Save / approve / when the page is left, never blocks the screen, and on failure the exam stays safe on this device.
- * Scan images never go to Drive (only scan records without images); marked PDFs go to Drive at approval as before. */
+ * Scan images go to Drive separately (Exam Tool/Scans/<exam id>/<scan id>.jpg), so any device that opens the exam shows the scanned pages. */
 'use strict';
 
 const Sync = (() => {
@@ -87,6 +87,7 @@ const Sync = (() => {
       }
       if (host.exam() && host.exam().id === id) setDrive('ok', '', Date.now());
       host.changed && host.changed('pushed', id);
+      pushImages(id);   // the scanned page images follow (only the ones Drive does not have yet)
       if (p.exam.uid) regQueue(id);   // the shared registry copy follows the Drive copy (sent only when the definition or key changed)
       return { ok: true, result: r };
     } catch (err) {
@@ -164,6 +165,7 @@ const Sync = (() => {
       if (out.kept || out.localOnly || (local && keepLocalDef && (Number(local.updated) || 0) > (Number(rem.updated) || 0))) { await remember(rem.id, Number(r.updated) || 0); st.dirty.add(rem.id); markDirty(rem.id); }
       else await remember(rem.id, stamp);
     } finally { st.quiet--; }
+    pullImages(rem.id);   // scanned pages this device lacks come from Drive in the background
     out.pending = st.dirty.has(rem.id);
     return out;
   }
@@ -190,6 +192,7 @@ const Sync = (() => {
       if (!d || (info ? stamp > Number(info.stamp) : stamp > Number(d.updated))) st.dirty.add(e.id);
     }
     if (st.dirty.size) { clearTimeout(st.timer); st.timer = setTimeout(() => flush(), 3000); }
+    (async () => { for (const e of exams) await pushImages(e.id); })();   // images scanned on this device before they were kept in Drive
     const cur = host.exam();
     if (cur) { const i = sy[cur.id]; if (i && !st.dirty.has(cur.id)) st.drive = { state: 'ok', at: i.at, msg: '' }; }
     render();
@@ -197,6 +200,7 @@ const Sync = (() => {
   }
   function showFor(exam) {
     if (!exam) { render(); return; }
+    pullImages(exam.id).then(() => pushImages(exam.id));
     syncState().then(sy => {
       const i = sy[exam.id];
       st.drive = i && !st.dirty.has(exam.id) ? { state: 'ok', at: i.at, msg: '' } : { state: 'idle', at: 0, msg: '' };
@@ -206,6 +210,72 @@ const Sync = (() => {
 
   // run fn without queuing a Drive save for what it writes (derived data such as a recomputed page layout)
   async function quietly(fn) { st.quiet++; try { return await fn(); } finally { st.quiet--; } }
+
+  // ---------- scanned page images in Drive (Exam Tool/Scans/<exam id>/<scan id>.jpg) ----------
+  // Every device uploads the pages it scanned and downloads the pages it lacks, so an exam opened anywhere shows its scans.
+  const IMG_KV = 'scanup', IMG_BATCH = 3 * 1024 * 1024, IMG_GET = 10;
+  const img = { up: null, push: new Map(), pull: new Map() };
+  async function upMap() { if (!img.up) img.up = (await DB.getKV(IMG_KV, {})) || {}; return img.up; }
+  const b64of = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1] || ''); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
+  function blobOf(b64) { const bin = atob(b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return new Blob([a], { type: 'image/jpeg' }); }
+  async function thumbOfBlob(blob) {
+    const bm = await createImageBitmap(blob), c = document.createElement('canvas');
+    c.width = 150; c.height = Math.max(1, Math.round(150 * bm.height / bm.width));
+    c.getContext('2d').drawImage(bm, 0, 0, c.width, c.height); if (bm.close) bm.close();
+    return c.toDataURL('image/jpeg', 0.7);
+  }
+  function pushImages(examId) {
+    if (!host || !host.cloudOk() || !examId) return Promise.resolve();
+    if (img.push.has(examId)) return img.push.get(examId);
+    const run = (async () => {
+      const up = await upMap(), done = up[examId] = up[examId] || {};
+      const todo = (await DB.byExam('scans', examId)).filter(s => s.blob && !done[s.id]);
+      let batch = [], size = 0;
+      const send = async () => {
+        if (!batch.length) return;
+        await post({ action: 'scanPut', examId, items: batch });
+        batch.forEach(b => { done[b.id] = 1; }); batch = []; size = 0;
+        await DB.setKV(IMG_KV, up);
+      };
+      for (const s of todo) {
+        const b64 = await b64of(s.blob);
+        if (size && size + b64.length > IMG_BATCH) await send();
+        batch.push({ id: s.id, b64 }); size += b64.length;
+      }
+      await send();
+    })().catch(err => console.warn('scan images to Drive:', err.message || err)).finally(() => img.push.delete(examId));
+    img.push.set(examId, run);
+    return run;
+  }
+  function pullImages(examId) {
+    if (!host || !host.cloudOk() || !examId) return Promise.resolve(0);
+    if (img.pull.has(examId)) return img.pull.get(examId);
+    const run = (async () => {
+      const need = (await DB.byExam('scans', examId)).filter(s => !s.blob);
+      if (!need.length) return 0;
+      let got = 0;
+      for (let i = 0; i < need.length; i += IMG_GET) {
+        const part = need.slice(i, i + IMG_GET);
+        const r = await post({ action: 'scanGet', examId, ids: part.map(s => s.id) });
+        const put = [];
+        for (const it of (r.items || [])) {
+          const s = part.find(x => x.id === it.id);
+          if (!s || !it.b64) continue;
+          s.blob = blobOf(it.b64); s.thumb = await thumbOfBlob(s.blob); delete s.noImage;
+          put.push(s);
+        }
+        if (put.length) {
+          await DB.putMany('scans', put, true);
+          const up = await upMap(); up[examId] = up[examId] || {}; put.forEach(s => { up[examId][s.id] = 1; }); await DB.setKV(IMG_KV, up);
+          got += put.length;
+          host.changed && host.changed('images', examId, put);
+        }
+      }
+      return got;
+    })().catch(err => { console.warn('scan images from Drive:', err.message || err); return 0; }).finally(() => img.pull.delete(examId));
+    img.pull.set(examId, run);
+    return run;
+  }
 
   // ---------- shared registry, class rosters and class results (Exam Tool/Shared on the server's Drive) ----------
   // Every exam version has a permanent uid ('A' + 9 of 0-9 A-Z). Its definition and key go to the shared registry when they change,
@@ -329,6 +399,6 @@ const Sync = (() => {
 
   return {
     init, render, devSaved, setDrive, pushNow, flush, list, entry, pull, start, showFor, quietly, pushedInfo, driveNewer, markDirty, stampOf, state: st, hhmm,
-    newUid, ensureUid, regAdopt, regQueue, regFlush, regPushNow, regIndex, regGet, rosters, rostersNow, post, regState: reg
+    newUid, ensureUid, pushImages, pullImages, regAdopt, regQueue, regFlush, regPushNow, regIndex, regGet, rosters, rostersNow, post, regState: reg
   };
 })();

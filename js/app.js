@@ -45,7 +45,15 @@
     if (!S.settings.aiDefaulted) { S.settings.ai.enabled = true; S.settings.aiDefaulted = true; setChanged = true; }
     if (setChanged) await saveSettings();
     S.exams = (await DB.all('exams')).sort((a, b) => (b.updated || 0) - (a.updated || 0));
-    Sync.init({ exam: () => S.exam, cloudOk, settings: () => S.settings, changed: what => { if (S.view === 'exams' && (what === 'listed' || what === 'pushed')) refreshExamsSoon(); } });
+    Sync.init({ exam: () => S.exam, cloudOk, settings: () => S.settings, changed: (what, examId, items) => {
+      if (S.view === 'exams' && (what === 'listed' || what === 'pushed')) refreshExamsSoon();
+      if (what === 'images' && S.exam && S.exam.id === examId) {   // scanned pages that arrived from Drive: show them
+        const byId = new Map((items || []).map(x => [x.id, x]));
+        S.scans.forEach(sc => { const n = byId.get(sc.id); if (n) { sc.blob = n.blob; sc.thumb = n.thumb; delete sc.noImage; } });
+        S.imgCache.clear(); PAGECACHE.clear();
+        clearTimeout(S._imgTimer); S._imgTimer = setTimeout(() => { if (!S.cam && ['scan', 'review', 'grade', 'results'].includes(S.view)) go(S.view); }, 1500);
+      }
+    } });
     // exams saved in Google Drive that this browser does not have yet are copied here automatically
     if (cloudOk()) (async () => {
       try {
